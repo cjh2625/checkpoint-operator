@@ -1,0 +1,1465 @@
+diff --git a/internal/cri/server/container_start.go b/internal/cri/server/container_start.go
+index 0c7653c..b3223a4 100644
+--- a/internal/cri/server/container_start.go
++++ b/internal/cri/server/container_start.go
+@@ -54,6 +54,32 @@ func (c *criService) StartContainer(ctx context.Context, r *runtime.StartContain
+ 	if err != nil {
+ 		return nil, fmt.Errorf("an error occurred when try to find container %q: %w", r.GetContainerId(), err)
+ 	}
++
++	// 복원 분기(container_start_restore_patch.go 참고): restore-refs 애너테이션이 붙은 Pod의 컨테이너는 아래 일반 task 생성 경로 대신 containerd 네이티브 클라이언트로 CRIU 체크포인트에서 이어 시작한다.
++	// 그래야 같은 StartContainer 호출 안에서 CRI 장부(Pid/StartedAt/이벤트)가 갱신되어 낡은 채로 남지 않는다.
++	// 애너테이션은 Pod(ObjectMeta.Annotations)에 달리고 CRI에서는 *sandbox*의 PodSandboxConfig.Annotations로 보인다. 컨테이너별 ContainerConfig.Annotations가 아니다(그쪽을 읽던 예전 버전은 매번 일반 경로로 넘어갔다).
++	restoreSandbox, sandboxErr := c.sandboxStore.Get(cntr.Metadata.SandboxID)
++	debugLog("StartContainer sandbox lookup: containerID=%s sandboxID=%s sandboxErr=%v", cntr.ID, cntr.Metadata.SandboxID, sandboxErr)
++	restoreRef, isRestore := "", false
++	if sandboxErr == nil {
++		restoreRef, isRestore = restoreRefFor(restoreSandbox.Config.GetAnnotations(), cntr.Metadata)
++	}
++	if isRestore {
++		log.G(ctx).Infof("RESTORE-PATCH: StartContainer called for id=%s name=%s attempt=%d ref=%s currentState=%s",
++			cntr.ID, cntr.Metadata.Config.GetMetadata().GetName(), cntr.Metadata.Config.GetMetadata().GetAttempt(), restoreRef, cntr.Status.Get().State())
++		// 아래 일반 경로와 같은 동시성 가드(setContainerStarting 주석 참고). 없으면 CRIU 복원이 진행 중일 때 두 번째 StartContainer가 들어와 복원된 컨테이너를 중복으로 만든다(장부가 아직 Created가 아니라고 표시하지 않았기 때문).
++		if err := setContainerStarting(cntr); err != nil {
++			log.G(ctx).Errorf("RESTORE-PATCH: setContainerStarting failed id=%s err=%v", cntr.ID, err)
++			return nil, fmt.Errorf("failed to set starting state for container %q: %w", cntr.ID, err)
++		}
++		defer func() {
++			if err := resetContainerStarting(cntr); err != nil {
++				log.G(ctx).WithError(err).Errorf("failed to reset starting state for container %q", cntr.ID)
++			}
++		}()
++		return c.startRestoredContainer(ctx, &cntr, restoreRef)
++	}
++
+ 	span.SetAttributes(tracing.Attribute("container.id", cntr.ID))
+ 	info, err := cntr.Container.Info(ctx)
+ 	if err != nil {
+diff --git a/internal/cri/server/container_start_restore_cleanup_test.go b/internal/cri/server/container_start_restore_cleanup_test.go
+new file mode 100644
+index 0000000..2ce30b9
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_cleanup_test.go
+@@ -0,0 +1,115 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package server
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"sort"
++	"testing"
++	"time"
++
++	containerd "github.com/containerd/containerd/v2/client"
++	containerstore "github.com/containerd/containerd/v2/internal/cri/store/container"
++	"github.com/containerd/errdefs"
++	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
++)
++
++func TestMarkRestoreStartFailed(t *testing.T) {
++	st, err := containerstore.StoreStatus(t.TempDir(), "c1", containerstore.Status{Pid: 42, CreatedAt: 1})
++	if err != nil {
++		t.Fatal(err)
++	}
++	cntr := &containerstore.Container{Metadata: containerstore.Metadata{ID: "c1"}, Status: st}
++	if got := cntr.Status.Get().State(); got != runtime.ContainerState_CONTAINER_CREATED {
++		t.Fatalf("precondition: state = %v", got)
++	}
++	markRestoreStartFailed(context.Background(), cntr, errors.New("criu failed: type RESTORE"))
++	s := cntr.Status.Get()
++	if s.State() != runtime.ContainerState_CONTAINER_EXITED {
++		t.Fatalf("state = %v, want exited (kubelet can then remove it)", s.State())
++	}
++	if s.Pid != 0 || s.ExitCode != errorStartExitCode || s.Reason != errorStartReason || s.Message != "criu failed: type RESTORE" {
++		t.Fatalf("status = %+v", s)
++	}
++}
++
++type fakeRestoreTask struct {
++	calls, opts int
++	err         error
++}
++
++func (f *fakeRestoreTask) Delete(_ context.Context, opts ...containerd.ProcessDeleteOpts) (*containerd.ExitStatus, error) {
++	f.calls++
++	f.opts = len(opts)
++	return nil, f.err
++}
++
++func TestDeleteFailedRestoreTask(t *testing.T) {
++	for _, e := range []error{nil, errdefs.ErrNotFound, errors.New("boom")} {
++		f := &fakeRestoreTask{err: e}
++		deleteFailedRestoreTask(context.Background(), f, "c1")
++		// Delete 한 번, WithProcessKill로(복원된 프로세스가 반쯤 떠 있을 수 있다)
++		if f.calls != 1 || f.opts != 1 {
++			t.Fatalf("err=%v: calls=%d opts=%d", e, f.calls, f.opts)
++		}
++	}
++}
++
++func TestKeepFailedRestoreLogs(t *testing.T) {
++	src, dir := t.TempDir(), filepath.Join(t.TempDir(), "logs")
++	present := filepath.Join(src, "restore.log")
++	if err := os.WriteFile(present, []byte("Error (criu/files-reg.c): bad mode"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	t0 := time.Date(2026, 10, 13, 7, 0, 0, 0, time.UTC)
++	id := "0123abcd"
++	keepFailedRestoreLogs(context.Background(), dir, 2, id, t0, present, filepath.Join(src, "criu-dump.log"))
++	b, err := os.ReadFile(filepath.Join(dir, id+"-20261013T070000.000000000Z", "restore.log"))
++	if err != nil || string(b) != "Error (criu/files-reg.c): bad mode" {
++		t.Fatalf("kept restore.log: %q %v", b, err)
++	}
++	// 보관할 것이 없다: 디렉터리도 만들지 않는다
++	keepFailedRestoreLogs(context.Background(), dir, 2, "ffff", t0, filepath.Join(src, "none"))
++	if _, err := os.Stat(filepath.Join(dir, "ffff-20261013T070000.000000000Z")); !os.IsNotExist(err) {
++		t.Fatalf("empty keep dir: %v", err)
++	}
++	// 이름의 시각 기준으로 가장 최근 2개만 남긴다(id 정렬 순서와 다르다)
++	keepFailedRestoreLogs(context.Background(), dir, 2, "ffffffff", t0.Add(time.Second), present)
++	keepFailedRestoreLogs(context.Background(), dir, 2, "00000000", t0.Add(2*time.Second), present)
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var got []string
++	for _, e := range entries {
++		got = append(got, e.Name())
++	}
++	sort.Strings(got)
++	want := []string{"00000000-20261013T070002.000000000Z", "ffffffff-20261013T070001.000000000Z"}
++	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
++		t.Fatalf("kept = %v, want %v", got, want)
++	}
++	// 보관 디렉터리를 쓸 수 없다(파일임): panic 없이 호출한 쪽이 계속 진행한다
++	bad := filepath.Join(src, "file")
++	if err := os.WriteFile(bad, nil, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	keepFailedRestoreLogs(context.Background(), bad, 2, id, t0, present)
++}
+diff --git a/internal/cri/server/container_start_restore_criuconf.go b/internal/cri/server/container_start_restore_criuconf.go
+new file mode 100644
+index 0000000..3fecab4
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_criuconf.go
+@@ -0,0 +1,93 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package server
++
++import (
++	"context"
++	"fmt"
++	"os"
++
++	containerd "github.com/containerd/containerd/v2/client"
++	"github.com/containerd/containerd/v2/core/containers"
++	"github.com/containerd/containerd/v2/pkg/oci"
++	"github.com/containerd/log"
++	"github.com/containerd/typeurl/v2"
++)
++
++const (
++	// runc가 복원과 dump 모두에서 읽어 CRIU 설정 파일로 넘기는 애너테이션(libcontainer/criu_linux.go handleCriuConfigurationFile). 이 파일의 설정이 RPC 설정을 덮어쓴다.
++	// 애너테이션이 없으면 runc는 runcDefaultCriuConfig를 넘긴다. runc는 task를 만들 때의 애너테이션을 계속 유지하므로 복원된 컨테이너의 일생 동안 남는다.
++	criuConfigAnnotation = "org.criu.config"
++
++	// 애너테이션이 없는 컨테이너, 곧 한 번도 복원되지 않은 모든 컨테이너에 runc가 쓰는 파일. 노드의 dump 옵션(예: skip-in-flight)을 여기에 둔다.
++	runcDefaultCriuConfig = "/etc/criu/runc.conf"
++
++	// 컨테이너별 설정 파일 이름. 컨테이너의 CRI root 디렉터리에 두며 RemoveContainer가 그 디렉터리를 지우므로 파일 수명이 컨테이너와 같다.
++	criuConfigFileName = "criu.conf"
++
++	// 체크포인트 때 열려 있던 TCP 연결을 "Connected TCP socket in image"로 실패하지 않고 CRIU가 버리게 한다. shim의 복원 옵션에는 TCP 플래그가 따로 없다.
++	// 복원 전용이다: dump에서 tcp-close는 CRIU가 연결된 연결을 아예 건너뛰게 한다(criu/sk-tcp.c dump_one_tcp).
++	restoreCriuConfig = "tcp-close\n"
++)
++
++// 복원 전용 CRIU 설정을 path에 쓰고 cntrd의 spec이 그것을 가리키게 한다.
++func prepareRestoreCriuConfig(ctx context.Context, cntrd containerd.Container, path string) error {
++	if err := os.WriteFile(path, []byte(restoreCriuConfig), 0o600); err != nil {
++		return err
++	}
++	if err := cntrd.Update(ctx, func(_ context.Context, _ *containerd.Client, c *containers.Container) error {
++		return setSpecAnnotation(c, criuConfigAnnotation, path)
++	}); err != nil {
++		return fmt.Errorf("setting %s on container spec: %w", criuConfigAnnotation, err)
++	}
++	return nil
++}
++
++// path의 복원 설정을 노드의 dump 설정(nodeConfig의 내용, 없으면 빈 파일)으로 바꿔, 복원된 컨테이너도 한 번도 복원 안 된 것과 똑같이 dump되게 한다.
++// 실패하면 파일을 지운다: CRIU는 없는 설정 파일을 건너뛰므로 tcp-close로 dump하는 것보다 낫다.
++func useDumpCriuConfig(ctx context.Context, path, nodeConfig string) {
++	b, err := os.ReadFile(nodeConfig)
++	if os.IsNotExist(err) {
++		b, err = nil, nil
++	}
++	if err == nil {
++		err = os.WriteFile(path, b, 0o600)
++	}
++	if err != nil {
++		log.G(ctx).WithError(err).Errorf("RESTORE-PATCH: could not switch %s to the dump config, removing it", path)
++		if rerr := os.Remove(path); rerr != nil && !os.IsNotExist(rerr) {
++			log.G(ctx).WithError(rerr).Errorf("RESTORE-PATCH: removing %s", path)
++		}
++	}
++}
++
++func setSpecAnnotation(c *containers.Container, key, value string) error {
++	v, err := typeurl.UnmarshalAny(c.Spec)
++	if err != nil {
++		return err
++	}
++	spec, ok := v.(*oci.Spec)
++	if !ok {
++		return fmt.Errorf("unexpected spec type %T", v)
++	}
++	if spec.Annotations == nil {
++		spec.Annotations = map[string]string{}
++	}
++	spec.Annotations[key] = value
++	c.Spec, err = typeurl.MarshalAnyToProto(spec)
++	return err
++}
+diff --git a/internal/cri/server/container_start_restore_criuconf_test.go b/internal/cri/server/container_start_restore_criuconf_test.go
+new file mode 100644
+index 0000000..21ffe2c
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_criuconf_test.go
+@@ -0,0 +1,104 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package server
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/containerd/containerd/v2/core/containers"
++	"github.com/containerd/containerd/v2/pkg/oci"
++	"github.com/containerd/typeurl/v2"
++)
++
++func TestUseDumpCriuConfig(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, criuConfigFileName)
++	node := filepath.Join(dir, "runc.conf")
++	read := func() string {
++		b, err := os.ReadFile(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return string(b)
++	}
++	// 노드 설정이 있다: 복원된 컨테이너는 정확히 그것만 받고 tcp-close는 사라진다
++	if err := os.WriteFile(path, []byte(restoreCriuConfig), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(node, []byte("skip-in-flight\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	useDumpCriuConfig(context.Background(), path, node)
++	if got := read(); got != "skip-in-flight\n" {
++		t.Fatalf("with node config: %q", got)
++	}
++	// 노드 설정이 없다: 한 번도 복원 안 되고 runc.conf도 없는 컨테이너처럼 빈 파일
++	if err := os.WriteFile(path, []byte(restoreCriuConfig), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	useDumpCriuConfig(context.Background(), path, filepath.Join(dir, "missing.conf"))
++	if got := read(); got != "" {
++		t.Fatalf("without node config: %q", got)
++	}
++	// 쓸 수 없다(path가 이미 없어진 디렉터리의 하위): tcp-close 파일이 남지 않는다
++	gone := filepath.Join(dir, "gone", criuConfigFileName)
++	useDumpCriuConfig(context.Background(), gone, node)
++	if _, err := os.Stat(gone); !os.IsNotExist(err) {
++		t.Fatalf("unwritable path: %v", err)
++	}
++}
++
++func TestUseDumpCriuConfigRemovesOnFailure(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, criuConfigFileName)
++	if err := os.WriteFile(path, []byte(restoreCriuConfig), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	// 노드 설정을 읽을 수 없다(디렉터리임): 복원 설정이 남아 있으면 안 된다
++	useDumpCriuConfig(context.Background(), path, dir)
++	if _, err := os.Stat(path); !os.IsNotExist(err) {
++		t.Fatalf("restore config left in place: %v", err)
++	}
++}
++
++func TestSetSpecAnnotation(t *testing.T) {
++	for _, existing := range []map[string]string{nil, {"keep": "me"}} {
++		spec := &oci.Spec{Version: "1.0.2", Annotations: existing}
++		pb, err := typeurl.MarshalAnyToProto(spec)
++		if err != nil {
++			t.Fatal(err)
++		}
++		c := &containers.Container{Spec: pb}
++		if err := setSpecAnnotation(c, criuConfigAnnotation, "/x.conf"); err != nil {
++			t.Fatal(err)
++		}
++		v, err := typeurl.UnmarshalAny(c.Spec)
++		if err != nil {
++			t.Fatal(err)
++		}
++		got := v.(*oci.Spec)
++		if got.Annotations[criuConfigAnnotation] != "/x.conf" || got.Version != "1.0.2" {
++			t.Fatalf("spec = %+v", got)
++		}
++		if existing != nil && got.Annotations["keep"] != "me" {
++			t.Fatalf("existing annotation lost: %v", got.Annotations)
++		}
++	}
++}
+diff --git a/internal/cri/server/container_start_restore_imagedir.go b/internal/cri/server/container_start_restore_imagedir.go
+new file mode 100644
+index 0000000..1653941
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_imagedir.go
+@@ -0,0 +1,87 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++
++	"github.com/containerd/containerd/v2/core/content"
++	"github.com/containerd/containerd/v2/core/images"
++	"github.com/containerd/containerd/v2/pkg/archive"
++	"github.com/containerd/log"
++
++	crmetadata "github.com/checkpoint-restore/checkpointctl/lib"
++	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
++)
++
++// desc가 가리키는 체크포인트 인덱스의 CRIU 이미지(containerd.WithTaskCheckpoint가 NewTask에 넘길 images.MediaTypeContainerd1Checkpoint 항목 하나)를 dir/<crmetadata.CheckpointDirectory>에 풀고 그 디렉터리를 돌려준다.
++// NewTask(containerd.WithRestoreImagePath(...))용이며, dir에 이전 시도가 남긴 것은 먼저 지운다. dir은 컨테이너의 <root>/ctrd-restore다(upstream CRI 복원이 푸는 곳, container_start.go의 checkpointRestoreDir).
++// 이미지를 그대로 넘기면 task 서비스(plugins/services/tasks/local.go Create)가 $XDG_RUNTIME_DIR(containerd에는 비어 있어 /tmp, 곧 루트 디스크) 아래 임시 디렉터리에 풀고 지우지 않아 복원마다 체크포인트 하나가 남는다(126개, 31GB로 디스크가 가득 찬 적이 있다).
++// 경로는 runc 옵션 CriuImagePath로 넘긴다(WithRestoreImagePath가 컨테이너의 런타임 옵션에서 시작하므로 SystemdCgroup 등은 그대로). upstream CRI의 RestoreFromPath 애너테이션은 쓰지 않는다:
++// 그러면 런타임이 Create 안에서 이미 복원해 버려(core/runtime/v2/shim.go), CRIU 복원이 실패해도 restore.log를 보관하거나 나중에 지울 task가 남지 않는다.
++func unpackRestoreImage(ctx context.Context, store content.Provider, desc imagespec.Descriptor, dir string) (string, error) {
++	p, err := content.ReadBlob(ctx, store, desc)
++	if err != nil {
++		return "", fmt.Errorf("reading checkpoint index: %w", err)
++	}
++	var index imagespec.Index
++	if err := json.Unmarshal(p, &index); err != nil {
++		return "", fmt.Errorf("decoding checkpoint index: %w", err)
++	}
++	var criu *imagespec.Descriptor
++	for i := range index.Manifests {
++		if index.Manifests[i].MediaType != images.MediaTypeContainerd1Checkpoint {
++			continue
++		}
++		if criu != nil {
++			return "", errors.New("checkpoint index has more than one CRIU image")
++		}
++		criu = &index.Manifests[i]
++	}
++	if criu == nil {
++		return "", fmt.Errorf("no CRIU image in checkpoint index %s", desc.Digest)
++	}
++
++	if err := os.RemoveAll(dir); err != nil {
++		return "", fmt.Errorf("removing old %s: %w", dir, err)
++	}
++	path := filepath.Join(dir, crmetadata.CheckpointDirectory)
++	if err := os.MkdirAll(path, 0o700); err != nil {
++		return "", err
++	}
++	ra, err := store.ReaderAt(ctx, *criu)
++	if err != nil {
++		return "", fmt.Errorf("opening CRIU image %s: %w", criu.Digest, err)
++	}
++	defer ra.Close()
++	if _, err := archive.Apply(ctx, path, content.NewReader(ra)); err != nil {
++		return "", fmt.Errorf("unpacking CRIU image into %s: %w", path, err)
++	}
++	return path, nil
++}
++
++// 복원이 끝나면 결과와 상관없이 dir을 지운다: task.Start가 돌아올 때 CRIU는 이미지를 다 읽은 뒤다. upstream CRI의 복원처럼 실패는 경고만 한다(컨테이너가 지워질 때 root 디렉터리와 함께 사라진다).
++func removeRestoreImageDir(ctx context.Context, dir string) {
++	if err := os.RemoveAll(dir); err != nil {
++		log.G(ctx).WithError(err).Warnf("RESTORE-PATCH: non-fatal: could not remove checkpoint restore dir %s", dir)
++	}
++}
+diff --git a/internal/cri/server/container_start_restore_imagedir_test.go b/internal/cri/server/container_start_restore_imagedir_test.go
+new file mode 100644
+index 0000000..be20344
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_imagedir_test.go
+@@ -0,0 +1,143 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package server
++
++import (
++	"archive/tar"
++	"bytes"
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/containerd/containerd/v2/core/content"
++	"github.com/containerd/containerd/v2/core/images"
++	"github.com/containerd/containerd/v2/plugins/content/local"
++	"github.com/opencontainers/go-digest"
++	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
++)
++
++func putBlob(t *testing.T, cs content.Store, mediaType string, b []byte) imagespec.Descriptor {
++	t.Helper()
++	d := imagespec.Descriptor{MediaType: mediaType, Digest: digest.FromBytes(b), Size: int64(len(b))}
++	if err := content.WriteBlob(context.Background(), cs, d.Digest.String(), bytes.NewReader(b), d); err != nil {
++		t.Fatal(err)
++	}
++	return d
++}
++
++func tarOf(t *testing.T, files map[string]string) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	tw := tar.NewWriter(&buf)
++	for name, body := range files {
++		// 테스트 실행자의 소유다: archive.Apply는 chown을 하는데 다른 소유자로는 root만 할 수 있다(containerd는 root로 돈다)
++		h := &tar.Header{Name: name, Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg, Uid: os.Getuid(), Gid: os.Getgid()}
++		if err := tw.WriteHeader(h); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := tw.Write([]byte(body)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := tw.Close(); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++// checkpointIndex는 checkpoint-operator의 체크포인트 이미지처럼(CRIU 이미지, rw 레이어, config 등) manifests를 묶은 인덱스를 저장한다.
++func checkpointIndex(t *testing.T, cs content.Store, manifests ...imagespec.Descriptor) imagespec.Descriptor {
++	t.Helper()
++	b, err := json.Marshal(imagespec.Index{Manifests: manifests})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return putBlob(t, cs, imagespec.MediaTypeImageIndex, b)
++}
++
++func TestUnpackRestoreImage(t *testing.T) {
++	cs, err := local.NewStore(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	criu := putBlob(t, cs, images.MediaTypeContainerd1Checkpoint, tarOf(t, map[string]string{"inventory.img": "inv", "pages-1.img": "pages"}))
++	rw := putBlob(t, cs, imagespec.MediaTypeImageLayerGzip, []byte("not the CRIU image"))
++	index := checkpointIndex(t, cs, rw, criu)
++
++	dir := filepath.Join(t.TempDir(), checkpointRestoreDir)
++	if err := os.MkdirAll(filepath.Join(dir, "checkpoint"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	stale := filepath.Join(dir, "checkpoint", "pages-9.img") // 이전 시도가 남긴 것
++	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	path, err := unpackRestoreImage(context.Background(), cs, index, dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := filepath.Join(dir, "checkpoint"); path != want {
++		t.Fatalf("path = %s, want %s (where upstream CRI restore unpacks)", path, want)
++	}
++	for name, body := range map[string]string{"inventory.img": "inv", "pages-1.img": "pages"} {
++		if b, err := os.ReadFile(filepath.Join(path, name)); err != nil || string(b) != body {
++			t.Fatalf("%s = %q, %v", name, b, err)
++		}
++	}
++	if _, err := os.Stat(stale); !os.IsNotExist(err) {
++		t.Fatalf("file of an earlier attempt still there: %v", err)
++	}
++}
++
++func TestUnpackRestoreImageErrors(t *testing.T) {
++	cs, err := local.NewStore(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	criu := putBlob(t, cs, images.MediaTypeContainerd1Checkpoint, tarOf(t, map[string]string{"inventory.img": "a"}))
++	criu2 := putBlob(t, cs, images.MediaTypeContainerd1Checkpoint, tarOf(t, map[string]string{"inventory.img": "b"}))
++	rw := putBlob(t, cs, imagespec.MediaTypeImageLayerGzip, []byte("rw"))
++	absent := imagespec.Descriptor{MediaType: images.MediaTypeContainerd1Checkpoint, Digest: digest.FromString("absent"), Size: 6}
++	for name, index := range map[string]imagespec.Descriptor{
++		"no CRIU image":   checkpointIndex(t, cs, rw),
++		"two CRIU images": checkpointIndex(t, cs, criu, criu2),
++		"CRIU blob gone":  checkpointIndex(t, cs, absent),
++		"index gone":      {MediaType: imagespec.MediaTypeImageIndex, Digest: digest.FromString("none"), Size: 4},
++	} {
++		if _, err := unpackRestoreImage(context.Background(), cs, index, filepath.Join(t.TempDir(), checkpointRestoreDir)); err == nil {
++			t.Errorf("%s: no error", name)
++		}
++	}
++}
++
++func TestRemoveRestoreImageDir(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), checkpointRestoreDir)
++	if err := os.MkdirAll(filepath.Join(dir, "checkpoint"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "checkpoint", "pages-1.img"), []byte("x"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	removeRestoreImageDir(context.Background(), dir)
++	if _, err := os.Stat(dir); !os.IsNotExist(err) {
++		t.Fatalf("still there: %v", err)
++	}
++	removeRestoreImageDir(context.Background(), dir) // 이미 없다: 할 일이 없다
++}
+diff --git a/internal/cri/server/container_start_restore_patch.go b/internal/cri/server/container_start_restore_patch.go
+new file mode 100644
+index 0000000..41f534b
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_patch.go
+@@ -0,0 +1,473 @@
++/*
++이 파일은 upstream containerd에 없다. StartContainer에 복원 분기를 추가한다(호출 지점은 container_start.go).
++checkpoint.example.com/restore-refs 애너테이션이 붙은 컨테이너는 새로 시작하지 않고 CRIU 체크포인트에서 이어 시작한다.
++
++이 패치는 containerd 안에 있으므로 복원 직후 containerd 자신의 CRI 장부(컨테이너 status의 Pid/StartedAt,
++CONTAINER_STARTED_EVENT, exit monitor)를 직접 갱신할 수 있다. kubelet 쪽에서 containerd 밖에서 task를 되살리면
++이 장부를 갱신하지 못해, kubelet이 StartContainer를 계속 다시 부르는 좀비 컨테이너 문제가 생겼다.
++
++CONTAINERD_CHECKPOINT_RESTORE_PATCH_ENABLED=true가 containerd 프로세스 환경에 있어야만 켜진다. 없으면(기본)
++restoreRefFor가 항상 false를 돌려주고 StartContainer는 upstream 그대로 동작한다.
++*/
++
++package server
++
++import (
++	"archive/tar"
++	"compress/gzip"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"time"
++
++	containerd "github.com/containerd/containerd/v2/client"
++	"github.com/containerd/containerd/v2/core/content"
++	"github.com/containerd/containerd/v2/internal/cri/constants"
++	containerstore "github.com/containerd/containerd/v2/internal/cri/store/container"
++	ctrdutil "github.com/containerd/containerd/v2/internal/cri/util"
++	containerdio "github.com/containerd/containerd/v2/pkg/cio"
++	"github.com/containerd/errdefs"
++	"github.com/containerd/log"
++	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
++	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
++)
++
++const (
++	// restore-refs 애너테이션 값은 컨테이너 이름 -> 복원할 containerd 체크포인트 이미지 참조를 담은 JSON이다. 예: {"counter-a":"single-counter-pod/counter-a:1759567000"}.
++	// checkpoint-operator가 대체 Pod를 만들 때 직접 달며, 그쪽의 restoreRefsAnnotation 상수(internal/controller/checkpoint_controller.go)와 형식이 정확히 같아야 한다.
++	restoreRefsAnnotation = "checkpoint.example.com/restore-refs"
++
++	// 이 패치 전체를 기본으로 꺼 두는 환경변수. 다시 빌드하지 않고 되돌릴 수 있다.
++	restorePatchEnabledEnv = "CONTAINERD_CHECKPOINT_RESTORE_PATCH_ENABLED"
++
++	// checkpoint-operator의 같은 이름 상수(internal/checkpoint/ephemeral_volumes.go)와 같은 값: 체크포인트마다 임시 볼륨 백업 압축 파일을 쓰는 호스트 로컬 디렉터리.
++	// 이 패치와 그 패키지는 import를 공유하지 않는 별도 프로그램이라 경로와 파일 이름 규칙(ephemeralVolumeBackupFileName)을 양쪽에서 같게 맞춰야 한다.
++	// checkpoint-operator Pod와 달리 이 프로세스(containerd)는 호스트에서 직접 돌아 이 경로에 닿기 위한 마운트가 필요 없다.
++	ephemeralVolumeBackupDir = "/var/lib/checkpoint-operator/volume-backups"
++)
++
++// 디버그 로그를 /tmp/restore-patch-debug.log에 덧붙인다.
++func debugLog(format string, args ...interface{}) {
++	f, err := os.OpenFile("/tmp/restore-patch-debug.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0666)
++	if err != nil {
++		return
++	}
++	defer f.Close()
++	fmt.Fprintf(f, "[%s] "+format+"\n", append([]interface{}{time.Now().Format(time.RFC3339Nano)}, args...)...)
++}
++
++// sandboxAnnotations(CRI 용어로 sandbox, 곧 *Pod*의 애너테이션이며 컨테이너 것이 아니다)에서 containerName을 찾는다. checkpoint-operator가 단 Pod 애너테이션(ObjectMeta.Annotations)은 PodSandboxConfig.Annotations로 보인다.
++// CRI의 컨테이너별 ContainerConfig에도 별도의 Annotations가 있지만 그것과 다르다(예전 버전은 그쪽을 읽어 애너테이션을 못 찾고 매번 일반 시작 경로로 넘어갔다).
++func restoreRefFor(sandboxAnnotations map[string]string, meta containerstore.Metadata) (ref string, ok bool) {
++	envVal := os.Getenv(restorePatchEnabledEnv)
++	name := meta.Config.GetMetadata().GetName()
++	raw, present := sandboxAnnotations[restoreRefsAnnotation]
++	debugLog("restoreRefFor called: containerName=%q envVal=%q annotationPresent=%v rawAnnotation=%q allSandboxAnnotations=%v",
++		name, envVal, present, raw, sandboxAnnotations)
++
++	if envVal != "true" {
++		debugLog("restoreRefFor: env check FAILED, returning false")
++		return "", false
++	}
++	if !present {
++		debugLog("restoreRefFor: annotation NOT present, returning false")
++		return "", false
++	}
++	var refs map[string]string
++	if err := json.Unmarshal([]byte(raw), &refs); err != nil {
++		debugLog("restoreRefFor: json unmarshal FAILED err=%v", err)
++		return "", false
++	}
++	ref, ok = refs[name]
++	debugLog("restoreRefFor: final decision name=%q ref=%q ok=%v parsedRefs=%v", name, ref, ok, refs)
++	return ref, ok
++}
++
++// containerd 네이티브 클라이언트로 cntr을 CRIU 체크포인트 이미지 ref에서 이어 시작한다(컨테이너 root에 푼 CRIU 이미지로 NewTask, unpackRestoreImage 참고).
++// 그다음 아래 일반(복원 아닌) 경로와 똑같이 CRI 장부를 갱신한다. kubelet 쪽 패치가 containerd 밖에서 할 수 없었고 좀비 버그의 원인이었던 단계다.
++func (c *criService) startRestoredContainer(ctx context.Context, cntr *containerstore.Container, ref string) (_ *runtime.StartContainerResponse, retErr error) {
++	meta := cntr.Metadata
++	id := cntr.ID
++	container := cntr.Container
++
++	debugLog("startRestoredContainer ENTERED id=%s ref=%s currentState=%s StartedAt=%d FinishedAt=%d",
++		id, ref, cntr.Status.Get().State(), cntr.Status.Get().StartedAt, cntr.Status.Get().FinishedAt)
++	log.G(ctx).Infof("RESTORE-PATCH: entering startRestoredContainer id=%s ref=%s currentState=%s StartedAt=%d FinishedAt=%d",
++		id, ref, cntr.Status.Get().State(), cntr.Status.Get().StartedAt, cntr.Status.Get().FinishedAt)
++
++	// 여기서부터의 실패는 upstream StartContainer가 setContainerStarting 직후에 하는 것처럼 컨테이너를 종료 상태로 남긴다.
++	defer func() {
++		if retErr != nil {
++			markRestoreStartFailed(ctx, cntr, retErr)
++		}
++	}()
++
++	ioCreation := func(string) (_ containerdio.IO, err error) {
++		stdoutWC, stderrWC, err := c.createContainerLoggers(meta.LogPath, meta.Config.GetTty())
++		if err != nil {
++			return nil, fmt.Errorf("failed to create container loggers: %w", err)
++		}
++		cntr.IO.AddOutput("log", stdoutWC, stderrWC)
++		cntr.IO.Pipe()
++		return cntr.IO, nil
++	}
++
++	checkpointImage, err := c.client.GetImage(ctx, ref)
++	if err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: GetImage failed id=%s ref=%s err=%v", id, ref, err)
++		return nil, fmt.Errorf("loading checkpoint image %s: %w", ref, err)
++	}
++	log.G(ctx).Infof("RESTORE-PATCH: got checkpoint image id=%s ref=%s", id, ref)
++
++	if err := applyCheckpointRW(ctx, c.client, container, checkpointImage); err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: applyCheckpointRW failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("applying checkpoint rw layer for %s: %w", id, err)
++	}
++	log.G(ctx).Infof("RESTORE-PATCH: rw layer applied id=%s", id)
++
++	if err := restoreEphemeralVolumes(ctx, container, ref); err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: restoreEphemeralVolumes failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("restoring ephemeral volumes for %s: %w", id, err)
++	}
++	log.G(ctx).Infof("RESTORE-PATCH: ephemeral volumes restored id=%s", id)
++
++	criuConfig := filepath.Join(c.getContainerRootDir(id), criuConfigFileName)
++	if err := prepareRestoreCriuConfig(ctx, container, criuConfig); err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: prepareRestoreCriuConfig failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("preparing CRIU restore config for %s: %w", id, err)
++	}
++
++	// upstream CRI의 복원이 푸는 곳에 풀고, 복원이 끝나면 결과와 상관없이 지운다(unpackRestoreImage 참고).
++	restoreDir := filepath.Join(c.getContainerRootDir(id), checkpointRestoreDir)
++	defer removeRestoreImageDir(ctx, restoreDir)
++	imagePath, err := unpackRestoreImage(ctx, c.client.ContentStore(), checkpointImage.Target(), restoreDir)
++	if err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: unpacking checkpoint image failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("unpacking checkpoint image %s for %s: %w", ref, id, err)
++	}
++	task, err := container.NewTask(ctx, ioCreation, containerd.WithRestoreImagePath(imagePath))
++	if err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: NewTask failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("creating restored task for %s: %w", id, err)
++	}
++	log.G(ctx).Infof("RESTORE-PATCH: task created id=%s taskPid=%d", id, task.Pid())
++	// 그리고 task가 생긴 뒤의 실패는 upstream이 NewTask 직후에 하는 것처럼 task를 지운다. task 디렉터리와 그 안의 CRIU restore.log도 같이 지워지므로 먼저 복사해 둔다.
++	defer func() {
++		if retErr != nil {
++			keepFailedRestoreLogs(ctx, failedRestoreLogDir, failedRestoreLogKeep, id, time.Now(), c.restoreLogPaths(id)...)
++			deleteFailedRestoreTask(ctx, task, id)
++		}
++	}()
++
++	if err := task.Start(ctx); err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: task.Start failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("starting restored task %s: %w", id, err)
++	}
++	// CRIU가 복원했다: 이제부터 같은 파일이 이 컨테이너의 dump에 쓰이므로 tcp-close가 아니라 노드의 dump 설정이 들어 있어야 한다.
++	useDumpCriuConfig(ctx, criuConfig, runcDefaultCriuConfig)
++	log.G(ctx).Infof("RESTORE-PATCH: task started id=%s taskPid=%d taskStatus=%v", id, task.Pid(), func() string {
++		st, serr := task.Status(ctx)
++		if serr != nil {
++			return fmt.Sprintf("status-err: %v", serr)
++		}
++		return string(st.Status)
++	}())
++
++	if err := cntr.Status.UpdateSync(func(status containerstore.Status) (containerstore.Status, error) {
++		status.Pid = task.Pid()
++		status.StartedAt = time.Now().UnixNano()
++		return status, nil
++	}); err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: UpdateSync failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("updating container %q state: %w", id, err)
++	}
++	log.G(ctx).Infof("RESTORE-PATCH: status updated id=%s newState=%s StartedAt=%d",
++		id, cntr.Status.Get().State(), cntr.Status.Get().StartedAt)
++
++	exitCh, err := task.Wait(ctrdutil.NamespacedContext())
++	if err != nil {
++		log.G(ctx).Errorf("RESTORE-PATCH: task.Wait failed id=%s err=%v", id, err)
++		return nil, fmt.Errorf("failed to wait for restored task: %w", err)
++	}
++	c.startContainerExitMonitor(context.Background(), id, task.Pid(), exitCh)
++
++	c.generateAndSendContainerEvent(ctx, id, meta.SandboxID, runtime.ContainerEventType_CONTAINER_STARTED_EVENT)
++
++	log.G(ctx).Infof("RESTORE-PATCH: startRestoredContainer returning success id=%s finalState=%s", id, cntr.Status.Get().State())
++
++	return &runtime.StartContainerResponse{}, nil
++}
++
++// markRestoreStartFailed와 deleteFailedRestoreTask는 실패한 복원에, upstream StartContainer가 실패한 시작에 하는 정리를 해 준다(containerd v2.3.6 container_start.go: setContainerStarting 직후의 status 갱신 defer와 NewTask 직후의 task.Delete defer).
++// 이게 없으면 task.Start에서 실패한 복원은 컨테이너가 CREATED로 남고 task도 그대로라, kubelet이 멈추지도(StopContainer가 2분 30초 대기) 지우지도("cannot delete running task") 못해 컨테이너 GC가 매번 막히고 노드 전체 정리가 밀렸다.
++func markRestoreStartFailed(ctx context.Context, cntr *containerstore.Container, cause error) {
++	if err := cntr.Status.UpdateSync(func(status containerstore.Status) (containerstore.Status, error) {
++		status.Pid = 0
++		status.FinishedAt = time.Now().UnixNano()
++		status.ExitCode = errorStartExitCode
++		status.Reason = errorStartReason
++		status.Message = cause.Error()
++		return status, nil
++	}); err != nil {
++		log.G(ctx).WithError(err).Errorf("RESTORE-PATCH: failed to set start failure state for container %q", cntr.ID)
++	}
++}
++
++const (
++	// 실패한 복원의 CRIU 로그를 두는 곳. 실패마다 <컨테이너 id>-<UTC 시각> 디렉터리 하나.
++	failedRestoreLogDir = "/var/lib/checkpoint-operator/logs"
++	// 보관 개수 상한: 가장 최근 이만큼만 남긴다(복원 로그는 수십~수백 KB이고, 복원이 계속 실패하는 Pod는 백오프 단계마다 하나씩 쌓는다).
++	failedRestoreLogKeep = 20
++)
++
++// 컨테이너 id의 task가 있는 동안 CRIU 로그가 있는 곳: runc는 restore.log를 shim 작업 디렉터리(<containerd root>/io.containerd.runtime.v2.task/<ns>/<id>, 번들에서 "work"로 연결)에 쓰고,
++// shim은 실패한 dump의 criu-dump.log를 번들(<containerd state>/io.containerd.runtime.v2.task/<ns>/<id>)에 남긴다. containerd의 Bundle.Delete(core/runtime/v2/bundle.go)는 task를 지울 때 둘 다 지운다.
++func (c *criService) restoreLogPaths(id string) []string {
++	const taskDir = "io.containerd.runtime.v2.task"
++	return []string{
++		filepath.Join(c.config.ContainerdRootDir, taskDir, constants.K8sContainerdNamespace, id, "restore.log"),
++		filepath.Join(filepath.Dir(c.config.StateDir), taskDir, constants.K8sContainerdNamespace, id, "criu-dump.log"),
++	}
++}
++
++// srcs 중 있는 파일을 dir/<id>-<now>로 복사한 뒤 그런 디렉터리를 최근 keep개만 남긴다. 호출한 쪽을 실패시키지 않는다: 로그를 못 남겨도 정리를 막으면 안 된다.
++func keepFailedRestoreLogs(ctx context.Context, dir string, keep int, id string, now time.Time, srcs ...string) {
++	dst := filepath.Join(dir, id+"-"+now.UTC().Format(keptLogTimeFormat))
++	n := 0
++	for _, src := range srcs {
++		b, err := os.ReadFile(src)
++		if os.IsNotExist(err) {
++			continue
++		}
++		if err == nil {
++			err = os.MkdirAll(dst, 0o700)
++		}
++		if err == nil {
++			err = os.WriteFile(filepath.Join(dst, filepath.Base(src)), b, 0o600)
++		}
++		if err != nil {
++			log.G(ctx).WithError(err).Warnf("RESTORE-PATCH: could not keep %s of failed restore %s", src, id)
++			continue
++		}
++		n++
++	}
++	if n == 0 {
++		return
++	}
++	log.G(ctx).Infof("RESTORE-PATCH: kept %d CRIU log(s) of failed restore id=%s in %s", n, id, dst)
++	pruneKeptRestoreLogs(ctx, dir, keep)
++}
++
++// 시각순으로 텍스트 정렬이 되고 파일 이름에 ':'가 없다.
++const keptLogTimeFormat = "20060102T150405.000000000Z"
++
++// dir에서 가장 최근 keep개를 빼고 지운다. 최근은 이름의 시각(<64자리 hex id>-<keptLogTimeFormat>)으로 정한다.
++func pruneKeptRestoreLogs(ctx context.Context, dir string, keep int) {
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		log.G(ctx).WithError(err).Warnf("RESTORE-PATCH: could not list %s", dir)
++		return
++	}
++	var names []string
++	for _, e := range entries {
++		if i := strings.IndexByte(e.Name(), '-'); e.IsDir() && i > 0 {
++			names = append(names, e.Name())
++		}
++	}
++	sort.Slice(names, func(i, j int) bool {
++		return names[i][strings.IndexByte(names[i], '-')+1:] < names[j][strings.IndexByte(names[j], '-')+1:]
++	})
++	for len(names) > keep {
++		if err := os.RemoveAll(filepath.Join(dir, names[0])); err != nil {
++			log.G(ctx).WithError(err).Warnf("RESTORE-PATCH: could not remove old kept log %s", names[0])
++		}
++		names = names[1:]
++	}
++}
++
++// deleteFailedRestoreTask가 쓰는 containerd.Task의 일부.
++type restoreTask interface {
++	Delete(context.Context, ...containerd.ProcessDeleteOpts) (*containerd.ExitStatus, error)
++}
++
++func deleteFailedRestoreTask(ctx context.Context, task restoreTask, id string) {
++	deferCtx, deferCancel := ctrdutil.DeferContext()
++	defer deferCancel()
++	// upstream처럼: 이벤트 모니터가 이미 지웠을 수 있다.
++	if _, err := task.Delete(deferCtx, containerd.WithProcessKill); err != nil && !errdefs.IsNotFound(err) {
++		log.G(ctx).WithError(err).Errorf("RESTORE-PATCH: failed to delete containerd task %q", id)
++	}
++}
++
++// checkpointImage의 rootfs-diff 레이어(체크포인트 시점의 컨테이너 쓰기 레이어, checkpoint-operator의 WithCheckpointRW가 담음)를 cntrd의 현재 스냅샷에 적용한다. startRestoredContainer가 CRIU의 프로세스·메모리 상태를 되살리기 전에 해야 한다.
++// 이게 없으면 복원된 컨테이너의 파일시스템은 평범한 CRI CreateContainer가 일반 이미지로 준비한 그대로라서, 체크포인트된 컨테이너가 볼륨 밖에 쓴 파일(예: 사이드카가 자기 /tmp의 파일로 stdout을 돌린 경우)이 없다.
++// 그 파일을 열고 있던 프로세스는 CRIU 복원이 "Can't open file ... No such file or directory"로 실패한다. containerd.WithTaskCheckpoint는 CRIU 메모리 덤프 항목만 NewTask에 연결하고 rootfs-diff는 보지 않으며,
++// containerd 자체 복원의 WithRestoreRW는 client.NewContainer용 옵션이라 이미 만들어진 컨테이너에는 쓸 수 없다. 이 함수가 WithRestoreRW와 같은 Apply를 이미 만들어진 컨테이너의 스냅샷에 직접 한다.
++func applyCheckpointRW(ctx context.Context, cl *containerd.Client, cntrd containerd.Container, checkpointImage containerd.Image) error {
++	info, err := cntrd.Info(ctx)
++	if err != nil {
++		return fmt.Errorf("getting container info: %w", err)
++	}
++
++	desc := checkpointImage.Target()
++	p, err := content.ReadBlob(ctx, cl.ContentStore(), desc)
++	if err != nil {
++		return fmt.Errorf("reading checkpoint index: %w", err)
++	}
++	var index imagespec.Index
++	if err := json.Unmarshal(p, &index); err != nil {
++		return fmt.Errorf("decoding checkpoint index: %w", err)
++	}
++
++	rw, err := containerd.GetIndexByMediaType(&index, imagespec.MediaTypeImageLayerGzip)
++	if err != nil {
++		if err == containerd.ErrMediaTypeNotFound {
++			// 체크포인트에 rw 레이어 diff가 없다(컨테이너가 볼륨 밖에 쓴 것이 없다): 적용할 것이 없다.
++			debugLog("applyCheckpointRW: no rw layer in checkpoint index, skipping")
++			return nil
++		}
++		return fmt.Errorf("finding rw layer in checkpoint index: %w", err)
++	}
++
++	mounts, err := cl.SnapshotService(info.Snapshotter).Mounts(ctx, info.SnapshotKey)
++	if err != nil {
++		return fmt.Errorf("getting snapshot mounts for %s: %w", info.SnapshotKey, err)
++	}
++	if _, err := cl.DiffService().Apply(ctx, *rw, mounts); err != nil {
++		return fmt.Errorf("applying rw layer: %w", err)
++	}
++	debugLog("applyCheckpointRW: applied rw layer digest=%s to snapshotKey=%s", rw.Digest, info.SnapshotKey)
++	return nil
++}
++
++// checkpoint-operator의 같은 이름 함수(internal/checkpoint/ephemeral_volumes.go)와 정확히 같아야 한다. 이유는 ephemeralVolumeBackupDir 설명 참고.
++func ephemeralVolumeBackupFileName(ref string) string {
++	safe := strings.NewReplacer("/", "_", ":", "_").Replace(ref)
++	return safe + ".ephemeral-volumes.tar"
++}
++
++// checkpoint-operator의 backupEphemeralVolumes(internal/checkpoint/ephemeral_volumes.go)가 ref에 저장해 둔 내용(emptyDir, 이미지가 Dockerfile VOLUME으로 선언한 익명 볼륨, /dev/shm)을 되돌려 놓는다. 없으면 아무것도 하지 않는다(체크포인트 때 백업할 것이 없던 컨테이너).
++// startRestoredContainer에서 applyCheckpointRW 직후, NewTask 전에 불러야 한다. CRIU가 이 경로 아래에 프로세스가 열어 둔 파일을 다시 열려 하기 때문에 내용이 먼저 디스크에 있어야 한다.
++func restoreEphemeralVolumes(ctx context.Context, cntrd containerd.Container, ref string) error {
++	// snapshot-keep 디렉터리(checkpoint-operator --volume-backup-mode=snapshot-keep)가 있으면 그것을, 없으면 예전처럼 압축 파일을 쓴다.
++	snapDir := filepath.Join(ephemeralVolumeBackupDir, ephemeralVolumeBackupDirName(ref))
++	_, snapErr := os.Stat(filepath.Join(snapDir, snapshotManifestFileName))
++	useSnapDir := snapErr == nil
++	path := filepath.Join(ephemeralVolumeBackupDir, ephemeralVolumeBackupFileName(ref))
++	var f *os.File
++	if !useSnapDir {
++		var err error
++		f, err = os.Open(path)
++		if err != nil {
++			if os.IsNotExist(err) {
++				debugLog("restoreEphemeralVolumes: no backup archive at %s or directory at %s, skipping", path, snapDir)
++				return nil
++			}
++			return fmt.Errorf("opening ephemeral volume archive %s: %w", path, err)
++		}
++		defer f.Close()
++	}
++
++	spec, err := cntrd.Spec(ctx)
++	if err != nil {
++		return fmt.Errorf("reading spec for container: %w", err)
++	}
++
++	// destMounts는 destination이 긴 것부터 정렬한다. 다른 destination의 경로 접두어인 것(예: "/data"와 "/data/sub")이 더 구체적인 쪽 몫을 가로채지 않게 하기 위해서다(resolveArchiveTarget 참고).
++	type destMount struct{ destNoSlash, source string }
++	destMounts := make([]destMount, 0, len(spec.Mounts))
++	for _, m := range spec.Mounts {
++		destMounts = append(destMounts, destMount{strings.TrimPrefix(m.Destination, "/"), m.Source})
++	}
++	sort.Slice(destMounts, func(i, j int) bool {
++		return len(destMounts[i].destNoSlash) > len(destMounts[j].destNoSlash)
++	})
++
++	resolveArchiveTarget := func(name string) (string, bool) {
++		for _, dm := range destMounts {
++			if name == dm.destNoSlash {
++				return dm.source, true
++			}
++			if strings.HasPrefix(name, dm.destNoSlash+"/") {
++				return filepath.Join(dm.source, strings.TrimPrefix(name, dm.destNoSlash+"/")), true
++			}
++		}
++		return "", false
++	}
++
++	if useSnapDir {
++		n, err := restoreFromSnapshotDir(snapDir, resolveArchiveTarget)
++		if err != nil {
++			return fmt.Errorf("restoring ephemeral volumes from %s: %w", snapDir, err)
++		}
++		debugLog("restoreEphemeralVolumes: restored %d entries from %s", n, snapDir)
++		return nil
++	}
++
++	gr, err := gzip.NewReader(f)
++	if err != nil {
++		return fmt.Errorf("opening gzip stream for %s: %w", path, err)
++	}
++	defer gr.Close()
++	tr := tar.NewReader(gr)
++
++	extracted := 0
++	for {
++		hdr, err := tr.Next()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return fmt.Errorf("reading tar entry from %s: %w", path, err)
++		}
++		name := strings.TrimSuffix(hdr.Name, "/")
++		target, ok := resolveArchiveTarget(name)
++		if !ok {
++			debugLog("restoreEphemeralVolumes: no live mount matches archive entry %q, skipping", hdr.Name)
++			continue
++		}
++		if err := extractTarEntry(tr, hdr, target); err != nil {
++			return fmt.Errorf("extracting %s to %s: %w", hdr.Name, target, err)
++		}
++		extracted++
++	}
++	debugLog("restoreEphemeralVolumes: extracted %d entries from %s", extracted, path)
++	return nil
++}
++
++// tar 항목 하나(tr이 읽을 위치에 있음)를 호스트 파일시스템의 target에 쓰고 원래 uid/gid로 chown한다.
++// chown이 없으면 추출된 항목이 체크포인트된 컨테이너의 비root 사용자가 아니라 이 프로세스(root로 도는 containerd)의 소유가 된다. PostgreSQL(uid/gid 70)에서 재시작 때 자기 데이터 파일을 열지 못하는 "Permission denied"로 알게 되었다.
++// checkpoint-operator 쪽 tar 작성은 항목마다 원래 uid/gid를 이미 기록하며, 이 함수가 그것을 복원 때 적용하는 짝이다.
++func extractTarEntry(tr *tar.Reader, hdr *tar.Header, target string) error {
++	switch hdr.Typeflag {
++	case tar.TypeDir:
++		return restoreDir(target, hdr.Mode, hdr.Uid, hdr.Gid)
++	case tar.TypeSymlink:
++		_ = os.Remove(target) // 없어도 괜찮다
++		if err := os.Symlink(hdr.Linkname, target); err != nil {
++			return err
++		}
++		return os.Lchown(target, hdr.Uid, hdr.Gid)
++	case tar.TypeReg:
++		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
++			return err
++		}
++		out, err := createRegular(target)
++		if err != nil {
++			return err
++		}
++		defer out.Close()
++		if _, err := io.Copy(out, tr); err != nil {
++			return err
++		}
++		return fchownChmod(out, hdr.Mode, hdr.Uid, hdr.Gid)
++	default:
++		// 장치 노드, fifo, 하드링크 등은 emptyDir·익명 볼륨 백업에 기대하지 않으므로 에러로 보지 않고 건너뛴다.
++		return nil
++	}
++}
+diff --git a/internal/cri/server/container_start_restore_snapshotdir.go b/internal/cri/server/container_start_restore_snapshotdir.go
+new file mode 100644
+index 0000000..0b34236
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_snapshotdir.go
+@@ -0,0 +1,148 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"golang.org/x/sys/unix"
++)
++
++// checkpoint-operator의 같은 이름 함수(internal/checkpoint/ephemeral_volumes.go)와 같다: ephemeralVolumeBackupDir 안에서 ref의 snapshot-keep 백업 디렉터리(볼륨 복사본과 manifest.json).
++// ephemeralVolumeBackupFileName처럼 양쪽을 직접 맞춰야 한다.
++func ephemeralVolumeBackupDirName(ref string) string {
++	safe := strings.NewReplacer("/", "_", ":", "_").Replace(ref)
++	return safe + ".ephemeral-volumes.d"
++}
++
++// checkpoint-operator의 snapshotManifest(internal/checkpoint/volume_snapshot.go)와 같다: 압축 항목마다 tar 헤더가 담을 내용을 가진 항목 하나.
++type snapshotManifest struct {
++	Version int             `json:"version"`
++	Entries []manifestEntry `json:"entries"`
++}
++
++type manifestEntry struct {
++	Name string `json:"name"`
++	Type string `json:"type"` // "dir", "reg", "symlink" 중 하나
++	Mode int64  `json:"mode"`
++	UID  int    `json:"uid"`
++	GID  int    `json:"gid"`
++	Size int64  `json:"size"`
++	Link string `json:"link,omitempty"`
++	File string `json:"file,omitempty"`
++}
++
++const snapshotManifestFileName = "manifest.json"
++
++// target을 백업된 mode·소유자 그대로의 디렉터리로 만든다. MkdirAll만 쓰면 이미 있는 디렉터리는 자기 mode를 유지하는데, 복원되는 모든 볼륨의 root는 이미 있다(kubelet의 새 emptyDir 0777, sandbox의 /dev/shm).
++// 프로그램이 거기에 자기 mode를 정해 둔 경우가 바뀌어 버린다: postgres는 데이터 디렉터리를 0700으로 만드는데 CRIU가 cwd 복원을 "has bad mode 040777 (expect 040700)"로 거부한다.
++// MkdirAll이 새로 만든 디렉터리는 mode에서 umask를 뺀 값이 되고 setuid/setgid/sticky는 빠진다(os.FileMode는 tar와 방식이 달라서).
++func restoreDir(target string, mode int64, uid, gid int) error {
++	if err := os.MkdirAll(target, 0o700); err != nil {
++		return err
++	}
++	if err := os.Chown(target, uid, gid); err != nil {
++		return err
++	}
++	// chown 뒤에 한다: chown이 setuid/setgid를 지우기 때문이다.
++	return unix.Chmod(target, uint32(mode&0o7777))
++}
++
++// 백업된 일반 파일의 target을 새로 만든다. 이미 있는 파일은 열지 않고 먼저 지운다: /dev/shm 같은 sticky world-writable 디렉터리에서는 fs.protected_regular가 남의 소유 파일을 O_CREAT로 여는 것을 막는데,
++// 복원을 재시도하면 이전 시도의 파일(이미 컨테이너 사용자로 chown됨)이 바로 그것이라 재시도마다 "permission denied"가 났다. O_EXCL|O_NOFOLLOW로 만들면 그 규칙의 취지(남의 기존 파일에 쓰지 않는다)를 지킨다: 그 사이 파일이나 심볼릭 링크가 생기면 열기가 실패한다.
++// Pod가 공유하는 마운트(/dev/shm, 공유 emptyDir)는 한 컨테이너만 복원한다(checkpoint-operator가 첫 컨테이너로만 백업하므로). 그래서 지워지는 파일을 열고 있는 복원된 형제가 없다.
++func createRegular(target string) (*os.File, error) {
++	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
++		return nil, err
++	}
++	return os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
++}
++
++// 복원된 일반 파일에 백업된 소유자를 주고 이어서 mode(setuid/setgid/sticky 포함)를 준다. chown이 setuid/setgid를 지우므로 chown이 먼저다.
++func fchownChmod(f *os.File, mode int64, uid, gid int) error {
++	if err := f.Chown(uid, gid); err != nil {
++		return err
++	}
++	return unix.Fchmod(int(f.Fd()), uint32(mode&0o7777))
++}
++
++// snapshot-keep 백업을 복원한다: manifest의 모든 항목을 살아 있는 마운트 source(resolve)로, extractTarEntry가 압축 항목에 하는 것과 같은 규칙으로 복원한다. 맞는 마운트가 없는 항목은 건너뛴다.
++func restoreFromSnapshotDir(dir string, resolve func(string) (string, bool)) (int, error) {
++	data, err := os.ReadFile(filepath.Join(dir, snapshotManifestFileName))
++	if err != nil {
++		return 0, err
++	}
++	var m snapshotManifest
++	if err := json.Unmarshal(data, &m); err != nil {
++		return 0, fmt.Errorf("decoding %s: %w", snapshotManifestFileName, err)
++	}
++	restored := 0
++	for _, e := range m.Entries {
++		target, ok := resolve(e.Name)
++		if !ok {
++			debugLog("restoreFromSnapshotDir: no live mount matches entry %q, skipping", e.Name)
++			continue
++		}
++		if err := restoreManifestEntry(dir, e, target); err != nil {
++			return restored, fmt.Errorf("restoring %s to %s: %w", e.Name, target, err)
++		}
++		restored++
++	}
++	return restored, nil
++}
++
++// extractTarEntry의 manifest 항목용 버전: 일반 파일 내용은 스냅샷에서 reflink로 가져오고 파일시스템이 안 되면 일반 복사한다.
++func restoreManifestEntry(dir string, e manifestEntry, target string) error {
++	switch e.Type {
++	case "dir":
++		return restoreDir(target, e.Mode, e.UID, e.GID)
++	case "symlink":
++		_ = os.Remove(target)
++		if err := os.Symlink(e.Link, target); err != nil {
++			return err
++		}
++		return os.Lchown(target, e.UID, e.GID)
++	case "reg":
++		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
++			return err
++		}
++		in, err := os.Open(filepath.Join(dir, e.File))
++		if err != nil {
++			return err
++		}
++		defer in.Close()
++		out, err := createRegular(target)
++		if err != nil {
++			return err
++		}
++		defer out.Close()
++		if err := unix.IoctlFileClone(int(out.Fd()), int(in.Fd())); err != nil {
++			debugLog("restoreManifestEntry: reflink %s failed (%v), copying", e.Name, err)
++			if _, err := io.Copy(out, in); err != nil {
++				return err
++			}
++		}
++		return fchownChmod(out, e.Mode, e.UID, e.GID)
++	default:
++		return nil
++	}
++}
+diff --git a/internal/cri/server/container_start_restore_snapshotdir_test.go b/internal/cri/server/container_start_restore_snapshotdir_test.go
+new file mode 100644
+index 0000000..20da229
+--- /dev/null
++++ b/internal/cri/server/container_start_restore_snapshotdir_test.go
+@@ -0,0 +1,217 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package server
++
++import (
++	"archive/tar"
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++)
++
++// 복원된 볼륨의 root는 이미 있다(새 emptyDir은 0777). 거기에 백업된 mode(특수 비트 포함)를 줘야 하며,
++// 이미 있는 파일(복원 재시도)은 덮어쓰지 않고 교체한다.
++func TestRestoreFromSnapshotDirExistingTargets(t *testing.T) {
++	snap, live := t.TempDir(), t.TempDir()
++	uid, gid := os.Getuid(), os.Getgid()
++	if err := os.WriteFile(filepath.Join(snap, "f1"), []byte("new"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	m := snapshotManifest{Version: 1, Entries: []manifestEntry{
++		{Name: "data", Type: "dir", Mode: 0o700, UID: uid, GID: gid},
++		{Name: "data/shared", Type: "dir", Mode: 0o2770, UID: uid, GID: gid},
++		{Name: "data/tmp", Type: "dir", Mode: 0o1777, UID: uid, GID: gid},
++		{Name: "data/f", Type: "reg", Mode: 0o4750, UID: uid, GID: gid, Size: 3, File: "f1"},
++	}}
++	data, _ := json.Marshal(m)
++	if err := os.WriteFile(filepath.Join(snap, snapshotManifestFileName), data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	target := filepath.Join(live, "vol")
++	for _, d := range []string{target, filepath.Join(target, "shared"), filepath.Join(target, "tmp")} {
++		if err := os.Mkdir(d, 0o777); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Chmod(d, 0o777); err != nil { // umask를 넘어서, kubelet의 emptyDir처럼
++			t.Fatal(err)
++		}
++	}
++	old := filepath.Join(target, "f")
++	if err := os.WriteFile(old, []byte("old content"), 0o666); err != nil {
++		t.Fatal(err)
++	}
++	// 두 번째 이름이 옛 inode를 살려 둔다: 해제되면 새 파일이 같은 inode 번호를 받아 SameFile이 둘을 구분하지 못할 수 있다.
++	keep := filepath.Join(live, "old-f")
++	if err := os.Link(old, keep); err != nil {
++		t.Fatal(err)
++	}
++	resolve := func(name string) (string, bool) {
++		if name == "data" {
++			return target, true
++		}
++		return filepath.Join(target, strings.TrimPrefix(name, "data/")), strings.HasPrefix(name, "data/")
++	}
++	if _, err := restoreFromSnapshotDir(snap, resolve); err != nil {
++		t.Fatal(err)
++	}
++	for p, want := range map[string]uint32{"": 0o700, "shared": 0o2770, "tmp": 0o1777, "f": 0o4750} {
++		var st syscall.Stat_t
++		if err := syscall.Stat(filepath.Join(target, p), &st); err != nil {
++			t.Fatal(err)
++		}
++		if got := st.Mode & 0o7777; got != want {
++			t.Errorf("%q mode = %#o, want %#o", p, got, want)
++		}
++	}
++	if got, _ := os.ReadFile(old); string(got) != "new" {
++		t.Errorf("f = %q, want the backed-up content", got)
++	}
++	if got, _ := os.ReadFile(keep); string(got) != "old content" {
++		t.Errorf("the old file was written through (now %q), not replaced", got)
++	}
++}
++
++// 압축 형태도 같게 적용한다: 이미 있는 볼륨 root가 mode를 돌려받는다.
++func TestExtractTarEntryExistingRoot(t *testing.T) {
++	target := filepath.Join(t.TempDir(), "vol")
++	if err := os.Mkdir(target, 0o777); err != nil {
++		t.Fatal(err)
++	}
++	os.Chmod(target, 0o777)
++	var buf bytes.Buffer
++	tw := tar.NewWriter(&buf)
++	uid, gid := os.Getuid(), os.Getgid()
++	tw.WriteHeader(&tar.Header{Name: "data/", Typeflag: tar.TypeDir, Mode: 0o700, Uid: uid, Gid: gid})
++	tw.WriteHeader(&tar.Header{Name: "data/f", Typeflag: tar.TypeReg, Mode: 0o640, Uid: uid, Gid: gid, Size: 2})
++	tw.Write([]byte("hi"))
++	tw.Close()
++	tr := tar.NewReader(&buf)
++	for _, sub := range []string{"", "f"} {
++		hdr, err := tr.Next()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := extractTarEntry(tr, hdr, filepath.Join(target, sub)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for p, want := range map[string]uint32{"": 0o700, "f": 0o640} {
++		var st syscall.Stat_t
++		syscall.Stat(filepath.Join(target, p), &st)
++		if got := st.Mode & 0o7777; got != want {
++			t.Errorf("%q mode = %#o, want %#o", p, got, want)
++		}
++	}
++}
++
++// 파일을 복원할 자리에 심어 둔 심볼릭 링크는 따라가지 않는다.
++func TestCreateRegularDoesNotFollowSymlink(t *testing.T) {
++	dir := t.TempDir()
++	victim := filepath.Join(dir, "victim")
++	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	link := filepath.Join(dir, "f")
++	if err := os.Symlink(victim, link); err != nil {
++		t.Fatal(err)
++	}
++	f, err := createRegular(link) // 링크 자체를 지우고 새 파일을 만든다
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.Close()
++	if got, _ := os.ReadFile(victim); string(got) != "keep" {
++		t.Errorf("victim = %q, written through the symlink", got)
++	}
++	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink != 0 {
++		t.Errorf("%s is still a symlink", link)
++	}
++}
++
++func TestRestoreFromSnapshotDir(t *testing.T) {
++	snap, live := t.TempDir(), t.TempDir()
++	uid, gid := os.Getuid(), os.Getgid()
++	if uid == 0 {
++		uid, gid = 1234, 2345 // 다른 사용자로 chown은 root만 할 수 있다
++	}
++	write := func(name, content string) {
++		if err := os.WriteFile(filepath.Join(snap, name), []byte(content), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write("f1", "alpha")
++	write("f2", "beta")
++	m := snapshotManifest{Version: 1, Entries: []manifestEntry{
++		{Name: "data", Type: "dir", Mode: 0o750, UID: uid, GID: gid},
++		{Name: "data/a.txt", Type: "reg", Mode: 0o640, UID: uid, GID: gid, Size: 5, File: "f1"},
++		{Name: "data/sub", Type: "dir", Mode: 0o700, UID: uid, GID: gid},
++		{Name: "data/sub/b", Type: "reg", Mode: 0o600, UID: uid, GID: gid, Size: 4, File: "f2"},
++		{Name: "data/link", Type: "symlink", Mode: 0o777, UID: uid, GID: gid, Link: "a.txt"},
++		{Name: "other/x", Type: "reg", Mode: 0o600, File: "f1"}, // 맞는 마운트 없음
++	}}
++	data, _ := json.Marshal(m)
++	if err := os.WriteFile(filepath.Join(snap, snapshotManifestFileName), data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	target := filepath.Join(live, "vol")
++	resolve := func(name string) (string, bool) {
++		if name == "data" {
++			return target, true
++		}
++		if strings.HasPrefix(name, "data/") {
++			return filepath.Join(target, strings.TrimPrefix(name, "data/")), true
++		}
++		return "", false
++	}
++
++	n, err := restoreFromSnapshotDir(snap, resolve)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if n != 5 {
++		t.Errorf("restored %d entries, want 5 (the unmatched one skipped)", n)
++	}
++	for p, want := range map[string]string{"a.txt": "alpha", "sub/b": "beta"} {
++		got, err := os.ReadFile(filepath.Join(target, p))
++		if err != nil || string(got) != want {
++			t.Errorf("%s = %q, %v", p, got, err)
++		}
++	}
++	for p, want := range map[string]os.FileMode{"a.txt": 0o640, "sub/b": 0o600, "sub": 0o700} {
++		fi, err := os.Stat(filepath.Join(target, p))
++		if err != nil || fi.Mode().Perm() != want {
++			t.Errorf("%s mode = %v, want %v (%v)", p, fi.Mode().Perm(), want, err)
++		}
++	}
++	if l, err := os.Readlink(filepath.Join(target, "link")); err != nil || l != "a.txt" {
++		t.Errorf("link -> %q, %v", l, err)
++	}
++	for _, p := range []string{"", "a.txt", "sub", "sub/b", "link"} {
++		fi, err := os.Lstat(filepath.Join(target, p))
++		if err != nil {
++			t.Fatal(err)
++		}
++		st := fi.Sys().(*syscall.Stat_t)
++		if int(st.Uid) != uid || int(st.Gid) != gid {
++			t.Errorf("%q owner = %d:%d, want %d:%d", p, st.Uid, st.Gid, uid, gid)
++		}
++	}
++}
