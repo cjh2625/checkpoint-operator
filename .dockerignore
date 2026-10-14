@@ -1,0 +1,7 @@
+# 매니저 바이너리를 빌드하는 데 필요 없는 것은 이미지 빌드 컨텍스트에서 뺀다.
+# (예전의 '모두 제외 후 *.go만 다시 포함' 방식은 classic docker builder가 cmd/ 같은 하위 디렉터리에
+# 적용하지 못해 cmd/main.go가 빠지는 문제가 있어 쓰지 않는다.)
+.git
+bin
+cover.out
+*.md
