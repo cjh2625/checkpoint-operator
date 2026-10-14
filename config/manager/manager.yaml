@@ -1,0 +1,168 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    control-plane: controller-manager
+    app.kubernetes.io/name: checkpoint-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: system
+---
+# DaemonSet이다(Deployment 아님). 컨트롤러가 노드의 containerd 소켓을 직접 쓰므로(CRI 체크포인트 이미지 자동 복원 경로는 cgroup v2 노드에서 동작하지 않아 우회),
+# 노드마다 정확히 하나가 그 노드의 containerd와 함께 돌아야 한다.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: controller-manager
+  namespace: system
+  labels:
+    control-plane: controller-manager
+    app.kubernetes.io/name: checkpoint-operator
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+      app.kubernetes.io/name: checkpoint-operator
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: manager
+      labels:
+        control-plane: controller-manager
+        app.kubernetes.io/name: checkpoint-operator
+    spec:
+      # 컨트롤 플레인 노드에서도 돌아야 한다. 단일 노드 클러스터에서는 그 노드가 유일한 노드이고 기본으로 control-plane taint가 있다.
+      tolerations:
+        - operator: Exists
+      securityContext:
+        # 노드의 containerd.sock은 root:root, 0660이라 kubebuilder 기본 제한(non-root)대로는 접근할 수 없어 root로 실행한다.
+        runAsNonRoot: false
+        runAsUser: 0
+      containers:
+      - command:
+        - /manager
+        args:
+          - --health-probe-bind-address=:8081
+          - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
+          # JSON 로그: "checkpoint"/"failure_detected"/"restore_ready" 이벤트를 jq로 읽어 측정에 쓴다.
+          - --zap-encoder=json
+          # 4인 이유는 cmd/main.go의 --max-concurrent-reconciles 참고.
+          - --max-concurrent-reconciles=4
+          # spec.volumeBackupMode가 없는 CR의 기본값: tar | snapshot-archive | snapshot-keep(internal/checkpoint/volume_snapshot.go).
+          # snapshot-keep은 containerd 복원 패치가 필요하다.
+          - --volume-backup-mode=snapshot-keep
+        image: controller:latest
+        imagePullPolicy: IfNotPresent
+        name: manager
+        env:
+          # ownsTarget(internal/controller)이 쓴다: 각 DaemonSet 인스턴스가 대상 Pod가 자기 노드에 있는 CR만 조정한다.
+          - name: NODE_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
+        ports:
+        - containerPort: 8081
+          name: health
+          protocol: TCP
+        - containerPort: 9443
+          name: webhook-server
+          protocol: TCP
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - "ALL"
+            # 대상 Pod의 emptyDir·익명 볼륨 내용을 읽기 전용 호스트 루트 마운트로 읽기 위해 필요하다(backupEphemeralVolumes). 내용은 이미지가 정한 다른 UID 소유에 0700인 경우가 많다(예: postgres).
+            # 이 프로세스는 UID 0이지만 ALL을 drop하면 root의 DAC 우회도 사라져 남의 파일을 읽을 수 없다. 읽기·탐색만 되는 DAC_READ_SEARCH를 줘서, 쓰기·실행까지 우회하는 DAC_OVERRIDE보다 좁게 허용한다.
+            add:
+            - "DAC_READ_SEARCH"
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        # 프로젝트 요구에 맞게 자원 요청·제한을 조정할 수 있다(https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/).
+        resources:
+          limits:
+            cpu: 500m
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 64Mi
+        volumeMounts:
+          - name: containerd-sock
+            mountPath: /run/containerd/containerd.sock
+          - name: cgroup
+            mountPath: /sys/fs/cgroup
+          - name: tmp
+            mountPath: /tmp
+          - name: host-root
+            mountPath: /host
+            readOnly: true
+            # 이 설정이 없으면 마운트는 Pod 시작 시점에 호스트 루트에 있던 것의 스냅샷일 뿐이라, 그 뒤 호스트에 생기는 마운트(예: 새 Pod의 /dev/shm이 bind-mount되는 sandbox별 tmpfs)가 보이지 않고 에러 없이 빈 디렉터리처럼 보인다.
+            # 직접 비교해서 알았다: 실제 컨테이너의 /dev/shm 내용은 호스트에 있었는데 mountSourcesFor가 /host 경로로 읽으면 항상 비어 있었다. 익명 볼륨(/var/lib/containerd 아래 일반 디렉터리)은 마운트가 아니라서 영향이 없었다.
+            mountPropagation: HostToContainer
+          - name: volume-backups
+            mountPath: /var/lib/checkpoint-operator/volume-backups
+          - name: pause-markers
+            mountPath: /var/lib/checkpoint-operator/pause-markers
+          - name: volume-snapshots
+            mountPath: /var/lib/checkpoint-operator/volume-snapshots
+          - name: webhook-cert
+            mountPath: /tmp/k8s-webhook-server/serving-certs
+            readOnly: true
+      volumes:
+        # Pod 어드미션 웹훅(internal/webhook/pod_restore_guard.go)이 쓰는 TLS 인증서·키. cert-manager 대신 자체 서명하는 것은 이 졸업작품의 범위에 맞춘 선택이다.
+        # Secret은 `kubectl create secret tls pco-webhook-server-cert`로 한 번 직접 만들고, 같은 인증서(자체 서명이라 CA와 같다)를 ValidatingWebhookConfiguration의 caBundle에도 직접 넣는다. 자동 갱신은 없다.
+        - name: webhook-cert
+          secret:
+            secretName: pco-webhook-server-cert
+        - name: containerd-sock
+          hostPath:
+            path: /run/containerd/containerd.sock
+            type: Socket
+        # Pod 단위 체크포인트는 대상 Pod cgroup의 cgroup.freeze 파일에 직접 써서 얼린다(internal/checkpoint/containerd_checkpointer.go). containerd 소켓으로는 할 수 없는 커널 기능이다.
+        # 컨테이너가 실제로 도는 계층에만 효과가 있으므로 복사본이 아니라 호스트의 실제 cgroup v2 계층이어야 한다.
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: tmp
+          emptyDir: {}
+        # 노드 전체 파일시스템의 읽기 전용 보기. emptyDir이나 이미지가 선언한 익명 볼륨 뒤의 호스트 디렉터리(/var/lib/kubelet/pods/<uid>/volumes/... 또는 containerd의 익명 볼륨 저장소)를
+        # 이 Pod 안에서는 다른 방법으로 닿을 수 없어 backupEphemeralVolumes가 읽는다(internal/checkpoint/ephemeral_volumes.go). 대상 볼륨 내용을 읽기만 하므로 읽기 전용이다.
+        - name: host-root
+          hostPath:
+            path: /
+            type: Directory
+        # backupEphemeralVolumes가 압축 파일을 쓰고 containerd 복원 패치(hack/containerd-restore-patch)가 복원 때 읽는 곳. 별도 프로그램의 상수와 이 경로가 같아야 한다(ephemeralVolumeBackupDir 참고).
+        # 패치는 호스트의 containerd 프로세스 자체이므로 이 경로에 닿는 마운트가 따로 필요 없다.
+        - name: volume-backups
+          hostPath:
+            path: /var/lib/checkpoint-operator/volume-backups
+            type: DirectoryOrCreate
+        # pause 마커(internal/checkpoint/pause_marker.go): Checkpoint가 어떤 컨테이너를 멈추려는지 기록해, 크래시·재시작한 이 Pod의 다음 인스턴스가 찾아 재개한다.
+        # 위 volume-backups처럼 노드 로컬이어야 같은 노드에서 재시작해도 기록이 남는다.
+        - name: pause-markers
+          hostPath:
+            path: /var/lib/checkpoint-operator/pause-markers
+            type: DirectoryOrCreate
+        # Pod가 멈춘 동안 뜬 볼륨 복사본을 재개 뒤 압축한다(internal/checkpoint/volume_snapshot.go). reflink가 되려면 /var/lib/kubelet, /var/lib/containerd와 같은 호스트 파일시스템이어야 하며,
+        # 아니면 멈춘 동안 압축하는 방식으로 대체된다.
+        - name: volume-snapshots
+          hostPath:
+            path: /var/lib/checkpoint-operator/volume-snapshots
+            type: DirectoryOrCreate
+      serviceAccountName: controller-manager
+      terminationGracePeriodSeconds: 10
+      # GHCR의 비공개 이미지를 kubelet이 받을 수 있게 한다. Secret은 `kubectl create secret docker-registry`로 따로 만들며 이 저장소에는 없다.
+      imagePullSecrets:
+        - name: ghcr-pull-secret

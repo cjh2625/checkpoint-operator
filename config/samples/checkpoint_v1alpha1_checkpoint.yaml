@@ -1,0 +1,13 @@
+apiVersion: checkpoint.example.com/v1alpha1
+kind: Checkpoint
+metadata:
+  labels:
+    app.kubernetes.io/name: checkpoint-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: checkpoint-sample
+spec:
+  targetPodSelector:
+    matchLabels:
+      app: counter
+  checkpointCostEstimate: 8s
+  assumedMTBF: 30m

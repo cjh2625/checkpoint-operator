@@ -1,0 +1,50 @@
+# restoreRefsAnnotation(checkpoint.example.com/restore-refs)을 누가 설정·변경·삭제할 수 있는지 강제하는 Pod 어드미션 웹훅(internal/webhook/pod_restore_guard.go의 패키지 설명 참고).
+# 아래 caBundle과 webhook-cert Secret(config/manager/manager.yaml)은 같은 자체 서명 인증서(`openssl req -x509 ...`, CN/SAN = pco-webhook-service.pco-system.svc)로 직접 채운다.
+# cert-manager는 쓰지 않는다. 인증서를 다시 만들면 caBundle도 직접 맞춰야 한다.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pco-webhook-service
+  namespace: pco-system
+  labels:
+    app.kubernetes.io/name: checkpoint-operator
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  selector:
+    control-plane: controller-manager
+    app.kubernetes.io/name: checkpoint-operator
+  ports:
+    - port: 443
+      targetPort: 9443
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+  labels:
+    app.kubernetes.io/name: checkpoint-operator
+    app.kubernetes.io/managed-by: kustomize
+webhooks:
+  - name: pod-restore-guard.checkpoint.example.com
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    # Fail-closed: 웹훅이 연결되는데 거부하면 경고만 하지 않고 실제로 막아야 한다(pod_restore_guard.go).
+    # 알려진 대가: 웹훅 Pod에 닿지 못하면 대상 네임스페이스의 Pod 생성·수정이 모두 막힌다. 막으려던 취약점을 조용히 다시 여는 것보다 낫다고 판단한 것이다.
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    clientConfig:
+      service:
+        name: pco-webhook-service
+        namespace: pco-system
+        path: /validate--v1-pod
+      caBundle: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURuakNDQW9hZ0F3SUJBZ0lVQitHdE1OdjAwa1BKME9WZWNHS1NHdTZISHdNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0xURXJNQ2tHQTFVRUF3d2ljR052TFhkbFltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMgpZekFlRncweU5qRXdNRGd4TWpFME5UTmFGdzB6TmpFd01EVXhNakUwTlROYU1DMHhLekFwQmdOVkJBTU1JbkJqCmJ5MTNaV0pvYjI5ckxYTmxjblpwWTJVdWNHTnZMWE41YzNSbGJTNXpkbU13Z2dFaU1BMEdDU3FHU0liM0RRRUIKQVFVQUE0SUJEd0F3Z2dFS0FvSUJBUURKclJmTG9BVlpNNk54UlIzSEQzSk5nMUtPYlhZWG45WHFSVXAzWERoZgp2dE5mbHRqUE9nREcxWWVFWmwvYk12OVNwK2NRam41U1B1Q3VFcWdmWU55SHJYanVDZjh3RTVLYlhOMEFEVlVLCmJ4Y2tCVmpsejRYUE5uUUtQV2kvWmJWUDdUOXJRemlVVkZ3TXd1L25wNHpsRUlJbnozNUNXV0syY1pEeVpxQTIKaElzMGltUXRSb1NTSkhLaG5LUmxlZkk0anZhUkZDSE9DSzJUd041VHRHOTVJbHpFejg1VkhnajljQ2NhOWxnMgp6MG1CMzZmZENYcmUvUnpuWXJMS2hEczkzc0t0alJuYVBBWmJ2TE80Qy9GUkUwVjcvS1gvc3BNYlRDZko3YjFuClA2UVE1NjB1VUIzTEJKZC90TGdaOEkyOTlLOXdSZU42cHA5U09XekZ2ZmdYQWdNQkFBR2pnYlV3Z2JJd0hRWUQKVlIwT0JCWUVGRVFNcDBlcEhEVWNmY0dTS1NuOXNKRU55OE1qTUI4R0ExVWRJd1FZTUJhQUZFUU1wMGVwSERVYwpmY0dTS1NuOXNKRU55OE1qTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3WHdZRFZSMFJCRmd3Vm9JaWNHTnZMWGRsClltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMlk0SXdjR052TFhkbFltaHZiMnN0YzJWeWRtbGoKWlM1d1kyOHRjM2x6ZEdWdExuTjJZeTVqYkhWemRHVnlMbXh2WTJGc01BMEdDU3FHU0liM0RRRUJDd1VBQTRJQgpBUUFPdk0vclQ5QjgxTVJnOExVWTQva1N3VVZxclBqTXlZQ1RkNlg5NGYwcFlieWNFcmc0WnROZTBXSHdBTkpICjNCT28yTDV0b1F1bDJmWDZ6YVlZRUw2NlJvMk9TZzFwd0tBZm96MWJ6QjNDQkYvbVV1T3BLSjVkbGFtaGR5RFMKRHZGcy81VjdFZFh2NzFLMXRIR2tlOEpsUmpBUnlsRlAvRmZjNzlpNGFrdFhuV3lBZzdYQTN1ZXRqSEk3OTg0Swp3bjJaR2VUdEZvNTdTVWdLVlJUYkwxZGc2cVBCSVg0VjBGbzZmbGUwTXF0NDVTcURSNTlpbTRTTE55bkJFaU9oCnN1eldJM3RGQk1tR2xFNEl1cDBsdkRJVGVsMnhrejBWYWxHenBla0o4d3Fpd2NhaXA3bFdDSmRBK0NqSnRHbFAKcWd5S3M5VzV6ajFZZUFzeks5QkY4WHBxCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        operations: ["CREATE", "UPDATE"]
+    # 이 오퍼레이터를 실제로 쓰는 네임스페이스(사용자가 레이블을 붙여야 함)로 범위를 좁혀 failurePolicy: Fail의 영향을 줄인다. 관계없는 네임스페이스의 Pod는 웹훅이 내려가도 영향이 없다.
+    # pco-system에도 레이블이 필요하다: 오퍼레이터 자신의 DaemonSet Pod가 거기서 만들어지기 때문이다.
+    namespaceSelector:
+      matchLabels:
+        checkpoint-operator-enabled: "true"

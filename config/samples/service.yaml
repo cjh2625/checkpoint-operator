@@ -1,0 +1,13 @@
+# selector 기반의 일반 Service. 복원 때 만드는 대체 Pod는 원본 Pod의 레이블(CheckpointStatus.PodLabels)을 달고 kubelet이 관리하는 진짜 Pod 객체라서,
+# 쿠버네티스 기본 EndpointSlice 컨트롤러가 Ready가 되면 자동으로 이 Pod를 다시 잡는다. 이 컨트롤러는 EndpointSlice를 직접 건드리지 않는다.
+apiVersion: v1
+kind: Service
+metadata:
+  name: counter-svc
+spec:
+  selector:
+    app: counter
+  ports:
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP

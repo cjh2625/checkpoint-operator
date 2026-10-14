@@ -1,0 +1,9 @@
+apiVersion: checkpoint.example.com/v1alpha1
+kind: Checkpoint
+metadata:
+  name: single-counter-checkpoint
+spec:
+  targetPodSelector:
+    matchLabels:
+      app: single-counter
+  baseCheckpointInterval: 15s
