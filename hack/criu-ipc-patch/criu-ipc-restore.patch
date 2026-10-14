@@ -1,0 +1,152 @@
+diff --git a/criu/ipc_ns.c b/criu/ipc_ns.c
+index 7e95be8..c113aa1 100644
+--- a/criu/ipc_ns.c
++++ b/criu/ipc_ns.c
+@@ -539,6 +539,105 @@ err:
+ 	return ret < 0 ? -1 : 0;
+ }
+ 
++/*
++ * 한 Pod의 모든 컨테이너는 IPC 네임스페이스 하나를 공유하고, 컨테이너마다의 체크포인트 이미지에 그 네임스페이스의
++ * SysV 객체가 모두 들어 있다. 먼저 복원된 컨테이너가 객체를 만들면 나중에 복원되는 컨테이너는 EEXIST로 실패하므로,
++ * id·key·크기가 같은 객체가 이미 있으면(이미지는 Pod 전체를 한꺼번에 얼린 상태에서 찍어 같은 상태다) 재사용한다.
++ * 하나라도 다르면 그대로 실패한다. 재사용이면 1, 없으면 0, 불일치면 -1을 돌려준다.
++ */
++static int ipc_obj_reusable(const char *what, int id, uint32_t key, key_t cur_key, unsigned long img_size,
++			    unsigned long cur_size)
++{
++	if (cur_key != (key_t)key || cur_size != img_size) {
++		pr_err("IPC %s id %d already exists with key %#x size %lu, image has key %#x size %lu\n", what, id,
++		       (unsigned int)cur_key, cur_size, key, img_size);
++		return -1;
++	}
++	pr_info("IPC %s id %d already restored by another container of this IPC namespace, reusing it\n", what, id);
++	return 1;
++}
++
++static int ipc_shm_existing(const IpcShmEntry *shm)
++{
++	struct shmid_ds ds;
++
++	if (shmctl(shm->desc->id, IPC_STAT, &ds) == -1)
++		return 0;
++	return ipc_obj_reusable("shm", shm->desc->id, shm->desc->key, ds.shm_perm.__key, shm->size, ds.shm_segsz);
++}
++
++static int ipc_sem_existing(const IpcSemEntry *sem)
++{
++	struct semid_ds ds;
++
++	if (semctl(sem->desc->id, 0, IPC_STAT, &ds) == -1)
++		return 0;
++	return ipc_obj_reusable("sem", sem->desc->id, sem->desc->key, ds.sem_perm.__key, sem->nsems, ds.sem_nsems);
++}
++
++static int ipc_msg_existing(const IpcMsgEntry *msq)
++{
++	struct msqid_ds ds;
++
++	if (msgctl(msq->desc->id, IPC_STAT, &ds) == -1)
++		return 0;
++	return ipc_obj_reusable("msg", msq->desc->id, msq->desc->key, ds.msg_perm.__key, 0, 0);
++}
++
++/* 건너뛴 객체의 내용도 이미지에서 항목 뒤에 이어지므로 읽어서 버린다. */
++static int skip_img_bytes(struct cr_img *img, size_t len)
++{
++	char buf[4096];
++
++	while (len > 0) {
++		size_t n = len < sizeof(buf) ? len : sizeof(buf);
++
++		if (read_img_buf(img, buf, n) < 0)
++			return -1;
++		len -= n;
++	}
++	return 0;
++}
++
++/* restore_content()가 shm 내용을 읽을 때 쓰는 것과 같은 raw fd 읽기. */
++static int skip_shm_content(struct cr_img *img, const IpcShmEntry *shm)
++{
++	char buf[4096];
++	ssize_t left = round_up(shm->size, sizeof(u32));
++	int ifd = img_raw_fd(img);
++
++	if (ifd < 0)
++		return -1;
++	while (left > 0) {
++		ssize_t r = read(ifd, buf, left < (ssize_t)sizeof(buf) ? left : (ssize_t)sizeof(buf));
++
++		if (r <= 0) {
++			pr_perror("Failed to skip IPC shared memory data");
++			return -1;
++		}
++		left -= r;
++	}
++	return 0;
++}
++
++static int skip_ipc_msg_queue_messages(struct cr_img *img, const IpcMsgEntry *msq)
++{
++	int msg_nr;
++
++	for (msg_nr = 0; msg_nr < msq->qnum; msg_nr++) {
++		IpcMsg *msg = NULL;
++		int ret;
++
++		if (pb_read_one(img, &msg, PB_IPCNS_MSG) <= 0)
++			return -EIO;
++		ret = skip_img_bytes(img, round_up(msg->msize, sizeof(u64)));
++		ipc_msg__free_unpacked(msg, NULL);
++		if (ret < 0)
++			return -EIO;
++	}
++	return 0;
++}
++
+ static int prepare_ipc_sem_values(struct cr_img *img, const IpcSemEntry *sem)
+ {
+ 	int ret, size;
+@@ -579,6 +678,12 @@ static int prepare_ipc_sem_desc(struct cr_img *img, const IpcSemEntry *sem)
+ 	};
+ 	struct semid_ds semid;
+ 
++	ret = ipc_sem_existing(sem);
++	if (ret < 0)
++		return -EEXIST;
++	if (ret > 0)
++		return skip_img_bytes(img, round_up(sizeof(u16) * sem->nsems, sizeof(u64)));
++
+ 	ret = sysctl_op(req, ARRAY_SIZE(req), CTL_WRITE, CLONE_NEWIPC);
+ 	if (ret < 0) {
+ 		pr_err("Failed to set desired IPC sem ID\n");
+@@ -712,6 +817,12 @@ static int prepare_ipc_msg_queue(struct cr_img *img, const IpcMsgEntry *msq)
+ 	};
+ 	struct msqid_ds msqid;
+ 
++	ret = ipc_msg_existing(msq);
++	if (ret < 0)
++		return -EEXIST;
++	if (ret > 0)
++		return skip_ipc_msg_queue_messages(img, msq);
++
+ 	ret = sysctl_op(req, ARRAY_SIZE(req), CTL_WRITE, CLONE_NEWIPC);
+ 	if (ret < 0) {
+ 		pr_err("Failed to set desired IPC msg ID\n");
+@@ -853,6 +964,15 @@ static int prepare_ipc_shm_seg(struct cr_img *img, const IpcShmEntry *shm)
+ 	if (collect_sysv_shmem(shm->desc->id, shm->size))
+ 		return -1;
+ 
++	ret = ipc_shm_existing(shm);
++	if (ret < 0)
++		return -EEXIST;
++	if (ret > 0) {
++		if (shm->has_in_pagemaps && shm->in_pagemaps)
++			return 0;
++		return skip_shm_content(img, shm);
++	}
++
+ 	ret = sysctl_op(req, ARRAY_SIZE(req), CTL_WRITE, CLONE_NEWIPC);
+ 	if (ret < 0) {
+ 		pr_err("Failed to set desired IPC shm ID\n");
