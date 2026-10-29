@@ -1,6 +1,15 @@
 # restoreRefsAnnotation(checkpoint.example.com/restore-refs)을 누가 설정·변경·삭제할 수 있는지 강제하는 Pod 어드미션 웹훅(internal/webhook/pod_restore_guard.go의 패키지 설명 참고).
-# 아래 caBundle과 webhook-cert Secret(config/manager/manager.yaml)은 같은 자체 서명 인증서(`openssl req -x509 ...`, CN/SAN = pco-webhook-service.pco-system.svc)로 직접 채운다.
-# cert-manager는 쓰지 않는다. 인증서를 다시 만들면 caBundle도 직접 맞춰야 한다.
+# ⚠ 이 파일은 `kubectl apply -f`로 단독 적용할 수 없다. caBundle은 환경마다(인증서를 다시 만들 때마다) 다른 값이라 값 대신 자리표시자
+#   (CABUNDLE-PLACEHOLDER_...)가 들어 있고, 서버가 base64가 아니라며 거부해 아무것도 바뀌지 않는다. 다음으로만 적용한다:
+#       ./hack/webhook-cabundle.sh --apply config/webhook/manifests.yaml
+#   스크립트가 인증서 Secret(pco-webhook-server-cert, config/manager/manager.yaml)에서 CA를 읽어 자리표시자를 바꿔 한 번에 적용하고 검증한다.
+#   처음 설치도, 인증서를 다시 만든 뒤 재배포도 같은 명령이다. 이 파일에 실제 인증서 값을 다시 넣지 않는다(스크립트가 거부한다).
+#   (kubectl delete -f는 그대로 쓸 수 있다.) 절차 전체: README.md "Pod Admission Webhook 설치".
+# 이 파일은 손으로 쓴다(+kubebuilder:webhook 마커가 없어 `make manifests`가 건드리지 않는다). `config/default`에도 포함되지 않아 `make deploy`로는 깔리지 않는다.
+# Secret의 인증서는 자체 서명(`openssl req -x509 ...`, CN/SAN = pco-webhook-service.pco-system.svc)이다. cert-manager는 쓰지 않는다(운영에는 cert-manager를 권장).
+# 인증서 자동 갱신은 없다: 다시 만들면 Secret을 바꾸고 위 명령을 다시 실행한다.
+# 한계: 오퍼레이터의 웹훅이 응답하지 않으면(엔드포인트는 있으나 무응답) 아래 Ignore 항목 때문에 kube-system·pco-system 밖의 Pod·Checkpoint 생성마다 약 3.1초가 늘어난다(timeoutSeconds 3).
+#       엔드포인트가 없으면 즉시 실패해 지연이 없다. pod-restore-guard는 Fail이라 그 경우 라벨 붙은 네임스페이스의 Pod 생성이 막힌다.
 apiVersion: v1
 kind: Service
 metadata:
@@ -37,7 +46,7 @@ webhooks:
         name: pco-webhook-service
         namespace: pco-system
         path: /validate--v1-pod
-      caBundle: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURuakNDQW9hZ0F3SUJBZ0lVQitHdE1OdjAwa1BKME9WZWNHS1NHdTZISHdNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0xURXJNQ2tHQTFVRUF3d2ljR052TFhkbFltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMgpZekFlRncweU5qRXdNRGd4TWpFME5UTmFGdzB6TmpFd01EVXhNakUwTlROYU1DMHhLekFwQmdOVkJBTU1JbkJqCmJ5MTNaV0pvYjI5ckxYTmxjblpwWTJVdWNHTnZMWE41YzNSbGJTNXpkbU13Z2dFaU1BMEdDU3FHU0liM0RRRUIKQVFVQUE0SUJEd0F3Z2dFS0FvSUJBUURKclJmTG9BVlpNNk54UlIzSEQzSk5nMUtPYlhZWG45WHFSVXAzWERoZgp2dE5mbHRqUE9nREcxWWVFWmwvYk12OVNwK2NRam41U1B1Q3VFcWdmWU55SHJYanVDZjh3RTVLYlhOMEFEVlVLCmJ4Y2tCVmpsejRYUE5uUUtQV2kvWmJWUDdUOXJRemlVVkZ3TXd1L25wNHpsRUlJbnozNUNXV0syY1pEeVpxQTIKaElzMGltUXRSb1NTSkhLaG5LUmxlZkk0anZhUkZDSE9DSzJUd041VHRHOTVJbHpFejg1VkhnajljQ2NhOWxnMgp6MG1CMzZmZENYcmUvUnpuWXJMS2hEczkzc0t0alJuYVBBWmJ2TE80Qy9GUkUwVjcvS1gvc3BNYlRDZko3YjFuClA2UVE1NjB1VUIzTEJKZC90TGdaOEkyOTlLOXdSZU42cHA5U09XekZ2ZmdYQWdNQkFBR2pnYlV3Z2JJd0hRWUQKVlIwT0JCWUVGRVFNcDBlcEhEVWNmY0dTS1NuOXNKRU55OE1qTUI4R0ExVWRJd1FZTUJhQUZFUU1wMGVwSERVYwpmY0dTS1NuOXNKRU55OE1qTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3WHdZRFZSMFJCRmd3Vm9JaWNHTnZMWGRsClltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMlk0SXdjR052TFhkbFltaHZiMnN0YzJWeWRtbGoKWlM1d1kyOHRjM2x6ZEdWdExuTjJZeTVqYkhWemRHVnlMbXh2WTJGc01BMEdDU3FHU0liM0RRRUJDd1VBQTRJQgpBUUFPdk0vclQ5QjgxTVJnOExVWTQva1N3VVZxclBqTXlZQ1RkNlg5NGYwcFlieWNFcmc0WnROZTBXSHdBTkpICjNCT28yTDV0b1F1bDJmWDZ6YVlZRUw2NlJvMk9TZzFwd0tBZm96MWJ6QjNDQkYvbVV1T3BLSjVkbGFtaGR5RFMKRHZGcy81VjdFZFh2NzFLMXRIR2tlOEpsUmpBUnlsRlAvRmZjNzlpNGFrdFhuV3lBZzdYQTN1ZXRqSEk3OTg0Swp3bjJaR2VUdEZvNTdTVWdLVlJUYkwxZGc2cVBCSVg0VjBGbzZmbGUwTXF0NDVTcURSNTlpbTRTTE55bkJFaU9oCnN1eldJM3RGQk1tR2xFNEl1cDBsdkRJVGVsMnhrejBWYWxHenBla0o4d3Fpd2NhaXA3bFdDSmRBK0NqSnRHbFAKcWd5S3M5VzV6ajFZZUFzeks5QkY4WHBxCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+      caBundle: CABUNDLE-PLACEHOLDER_run_hack-webhook-cabundle.sh_--apply
     rules:
       - apiGroups: [""]
         apiVersions: ["v1"]
@@ -63,7 +72,7 @@ webhooks:
         name: pco-webhook-service
         namespace: pco-system
         path: /validate-checkpoint-example-com-v1alpha1-checkpoint
-      caBundle: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURuakNDQW9hZ0F3SUJBZ0lVQitHdE1OdjAwa1BKME9WZWNHS1NHdTZISHdNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0xURXJNQ2tHQTFVRUF3d2ljR052TFhkbFltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMgpZekFlRncweU5qRXdNRGd4TWpFME5UTmFGdzB6TmpFd01EVXhNakUwTlROYU1DMHhLekFwQmdOVkJBTU1JbkJqCmJ5MTNaV0pvYjI5ckxYTmxjblpwWTJVdWNHTnZMWE41YzNSbGJTNXpkbU13Z2dFaU1BMEdDU3FHU0liM0RRRUIKQVFVQUE0SUJEd0F3Z2dFS0FvSUJBUURKclJmTG9BVlpNNk54UlIzSEQzSk5nMUtPYlhZWG45WHFSVXAzWERoZgp2dE5mbHRqUE9nREcxWWVFWmwvYk12OVNwK2NRam41U1B1Q3VFcWdmWU55SHJYanVDZjh3RTVLYlhOMEFEVlVLCmJ4Y2tCVmpsejRYUE5uUUtQV2kvWmJWUDdUOXJRemlVVkZ3TXd1L25wNHpsRUlJbnozNUNXV0syY1pEeVpxQTIKaElzMGltUXRSb1NTSkhLaG5LUmxlZkk0anZhUkZDSE9DSzJUd041VHRHOTVJbHpFejg1VkhnajljQ2NhOWxnMgp6MG1CMzZmZENYcmUvUnpuWXJMS2hEczkzc0t0alJuYVBBWmJ2TE80Qy9GUkUwVjcvS1gvc3BNYlRDZko3YjFuClA2UVE1NjB1VUIzTEJKZC90TGdaOEkyOTlLOXdSZU42cHA5U09XekZ2ZmdYQWdNQkFBR2pnYlV3Z2JJd0hRWUQKVlIwT0JCWUVGRVFNcDBlcEhEVWNmY0dTS1NuOXNKRU55OE1qTUI4R0ExVWRJd1FZTUJhQUZFUU1wMGVwSERVYwpmY0dTS1NuOXNKRU55OE1qTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3WHdZRFZSMFJCRmd3Vm9JaWNHTnZMWGRsClltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMlk0SXdjR052TFhkbFltaHZiMnN0YzJWeWRtbGoKWlM1d1kyOHRjM2x6ZEdWdExuTjJZeTVqYkhWemRHVnlMbXh2WTJGc01BMEdDU3FHU0liM0RRRUJDd1VBQTRJQgpBUUFPdk0vclQ5QjgxTVJnOExVWTQva1N3VVZxclBqTXlZQ1RkNlg5NGYwcFlieWNFcmc0WnROZTBXSHdBTkpICjNCT28yTDV0b1F1bDJmWDZ6YVlZRUw2NlJvMk9TZzFwd0tBZm96MWJ6QjNDQkYvbVV1T3BLSjVkbGFtaGR5RFMKRHZGcy81VjdFZFh2NzFLMXRIR2tlOEpsUmpBUnlsRlAvRmZjNzlpNGFrdFhuV3lBZzdYQTN1ZXRqSEk3OTg0Swp3bjJaR2VUdEZvNTdTVWdLVlJUYkwxZGc2cVBCSVg0VjBGbzZmbGUwTXF0NDVTcURSNTlpbTRTTE55bkJFaU9oCnN1eldJM3RGQk1tR2xFNEl1cDBsdkRJVGVsMnhrejBWYWxHenBla0o4d3Fpd2NhaXA3bFdDSmRBK0NqSnRHbFAKcWd5S3M5VzV6ajFZZUFzeks5QkY4WHBxCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+      caBundle: CABUNDLE-PLACEHOLDER_run_hack-webhook-cabundle.sh_--apply
     rules:
       - apiGroups: ["checkpoint.example.com"]
         apiVersions: ["v1alpha1"]
@@ -83,7 +92,7 @@ webhooks:
         name: pco-webhook-service
         namespace: pco-system
         path: /validate-v1-pod-restart-policy
-      caBundle: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURuakNDQW9hZ0F3SUJBZ0lVQitHdE1OdjAwa1BKME9WZWNHS1NHdTZISHdNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0xURXJNQ2tHQTFVRUF3d2ljR052TFhkbFltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMgpZekFlRncweU5qRXdNRGd4TWpFME5UTmFGdzB6TmpFd01EVXhNakUwTlROYU1DMHhLekFwQmdOVkJBTU1JbkJqCmJ5MTNaV0pvYjI5ckxYTmxjblpwWTJVdWNHTnZMWE41YzNSbGJTNXpkbU13Z2dFaU1BMEdDU3FHU0liM0RRRUIKQVFVQUE0SUJEd0F3Z2dFS0FvSUJBUURKclJmTG9BVlpNNk54UlIzSEQzSk5nMUtPYlhZWG45WHFSVXAzWERoZgp2dE5mbHRqUE9nREcxWWVFWmwvYk12OVNwK2NRam41U1B1Q3VFcWdmWU55SHJYanVDZjh3RTVLYlhOMEFEVlVLCmJ4Y2tCVmpsejRYUE5uUUtQV2kvWmJWUDdUOXJRemlVVkZ3TXd1L25wNHpsRUlJbnozNUNXV0syY1pEeVpxQTIKaElzMGltUXRSb1NTSkhLaG5LUmxlZkk0anZhUkZDSE9DSzJUd041VHRHOTVJbHpFejg1VkhnajljQ2NhOWxnMgp6MG1CMzZmZENYcmUvUnpuWXJMS2hEczkzc0t0alJuYVBBWmJ2TE80Qy9GUkUwVjcvS1gvc3BNYlRDZko3YjFuClA2UVE1NjB1VUIzTEJKZC90TGdaOEkyOTlLOXdSZU42cHA5U09XekZ2ZmdYQWdNQkFBR2pnYlV3Z2JJd0hRWUQKVlIwT0JCWUVGRVFNcDBlcEhEVWNmY0dTS1NuOXNKRU55OE1qTUI4R0ExVWRJd1FZTUJhQUZFUU1wMGVwSERVYwpmY0dTS1NuOXNKRU55OE1qTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3WHdZRFZSMFJCRmd3Vm9JaWNHTnZMWGRsClltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMlk0SXdjR052TFhkbFltaHZiMnN0YzJWeWRtbGoKWlM1d1kyOHRjM2x6ZEdWdExuTjJZeTVqYkhWemRHVnlMbXh2WTJGc01BMEdDU3FHU0liM0RRRUJDd1VBQTRJQgpBUUFPdk0vclQ5QjgxTVJnOExVWTQva1N3VVZxclBqTXlZQ1RkNlg5NGYwcFlieWNFcmc0WnROZTBXSHdBTkpICjNCT28yTDV0b1F1bDJmWDZ6YVlZRUw2NlJvMk9TZzFwd0tBZm96MWJ6QjNDQkYvbVV1T3BLSjVkbGFtaGR5RFMKRHZGcy81VjdFZFh2NzFLMXRIR2tlOEpsUmpBUnlsRlAvRmZjNzlpNGFrdFhuV3lBZzdYQTN1ZXRqSEk3OTg0Swp3bjJaR2VUdEZvNTdTVWdLVlJUYkwxZGc2cVBCSVg0VjBGbzZmbGUwTXF0NDVTcURSNTlpbTRTTE55bkJFaU9oCnN1eldJM3RGQk1tR2xFNEl1cDBsdkRJVGVsMnhrejBWYWxHenBla0o4d3Fpd2NhaXA3bFdDSmRBK0NqSnRHbFAKcWd5S3M5VzV6ajFZZUFzeks5QkY4WHBxCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+      caBundle: CABUNDLE-PLACEHOLDER_run_hack-webhook-cabundle.sh_--apply
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name

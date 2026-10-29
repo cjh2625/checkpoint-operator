@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # 웹훅 서버 인증서를 검증할 CA를 ValidatingWebhookConfiguration의 caBundle에 채우고, 채운 결과를 검증한다.
 #
-# 왜 필요한가: config/webhook/manifests.yaml의 caBundle은 특정 환경의 인증서 값이다. 다른 환경(또는 인증서를 다시 만든 같은 환경)에서
-# 그 매니페스트를 그대로 apply하면 기존 pod-restore-guard 포함 모든 항목의 caBundle이 어긋나 TLS 검증이 실패한다.
-# 이 스크립트는 클러스터의 실제 인증서 Secret에서 값을 읽어 caBundle만 바꾼다(다른 필드는 건드리지 않고, 전후 비교로 확인한다).
+# 왜 필요한가: caBundle은 환경마다(인증서를 다시 만들 때마다) 다른 값이다. 그래서 config/webhook/manifests.yaml에는 값 대신 자리표시자가 있고,
+# 그 매니페스트는 `kubectl apply -f`로 단독 적용할 수 없다(자리표시자는 base64가 아니라 서버가 거부하므로 아무것도 바뀌지 않는다).
+# 이 스크립트가 클러스터의 실제 인증서 Secret에서 값을 읽어 자리표시자를 치환해 한 번에 적용하거나(--apply), 이미 깔린 설정의 caBundle만 바꾼다.
+#
+# 인증서 발급, Secret 생성, 적용, 검증 순서는 README.md의 "Pod Admission Webhook 설치" 참고. 인증서 자동 갱신은 없다(재발급하면 Secret을 바꾸고
+# 이 스크립트를 다시 실행한다). 운영용으로는 cert-manager가 권장이다.
 #
 # caBundle에는 서버 인증서가 아니라 그것을 검증할 수 있는 CA 인증서가 들어가야 한다. 지금은 자체 서명 인증서 하나를 서버 인증서이자 CA로 쓰므로
 # 둘이 같아서 동작한다. Secret에 ca.crt가 있으면 그것을(별도 CA가 서명한 서버 인증서), 없으면 tls.crt를 쓰되 자체 서명일 때만 허용한다.
@@ -13,7 +16,10 @@
 #       --secret NAME      인증서 Secret (기본 pco-webhook-server-cert)
 #       --service NAME     웹훅 Service. 이 Service를 가리키는 항목만 채운다 (기본 pco-webhook-service)
 #       --vwc NAME         ValidatingWebhookConfiguration (기본 validating-webhook-configuration)
-#       --dry-run          무엇을 바꿀지만 출력하고 바꾸지 않는다
+#       --apply FILE       FILE(config/webhook/manifests.yaml)의 caBundle 자리표시자를 실제 CA로 바꿔 한 번에 apply한 뒤 검증한다.
+#                          자리표시자가 아닌 caBundle 값이 박혀 있거나 자리표시자가 없으면 거부한다. 처음 설치와 기존 설치 재배포 모두 이 방법을 쓴다.
+#                          apply 전에 kubectl diff로 caBundle 외에 바뀌는 줄을 보여 준다.
+#       --dry-run          무엇을 바꿀지만 출력하고 바꾸지 않는다(--apply와 함께 쓰면 서버 dry-run)
 #       --verify-only      바꾸지 않고 검증만 한다(불일치면 실패)
 #       --no-probe         2단계 검증(실제 웹훅 호출)을 건너뛴다. 기본은 임시 네임스페이스를 만들어 호출해 본다
 # 종료 코드: 0 정상 / 1 검증 실패·불일치 / 2 사용법·사전 조건 오류
@@ -21,7 +27,9 @@
 set -euo pipefail
 
 NS=pco-system SECRET=pco-webhook-server-cert SVC=pco-webhook-service VWC=validating-webhook-configuration
-DRY=0 VERIFY_ONLY=0 PROBE=1
+DRY=0 VERIFY_ONLY=0 PROBE=1 APPLY_FILE=""
+# manifests.yaml의 caBundle 자리표시자. base64가 아닌 문자('-', '_', '.')가 들어 있어 apiserver가 거부하므로, 실수로 단독 apply해도 아무것도 바뀌지 않는다.
+PLACEHOLDER='CABUNDLE-PLACEHOLDER_run_hack-webhook-cabundle.sh_--apply'
 KUBECTL=${KUBECTL:-kubectl}
 
 die() { echo "ERROR: $*" >&2; exit "${2:-1}"; }
@@ -32,6 +40,7 @@ while [ $# -gt 0 ]; do
 	--secret) SECRET=$2; shift 2 ;;
 	--service) SVC=$2; shift 2 ;;
 	--vwc) VWC=$2; shift 2 ;;
+	--apply) APPLY_FILE=$2; shift 2 ;;
 	--dry-run) DRY=1; shift ;;
 	--verify-only) VERIFY_ONLY=1; shift ;;
 	--no-probe) PROBE=0; shift ;;
@@ -40,6 +49,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 for c in "$KUBECTL" openssl base64 sed grep diff; do command -v "$c" > /dev/null || die "$c not found" 2; done
+[ -z "$APPLY_FILE" ] || [ $VERIFY_ONLY -eq 0 ] || die "--apply and --verify-only cannot be combined" 2
 
 T=$(mktemp -d); PROBE_NS=""
 cleanup() { [ -n "$PROBE_NS" ] && "$KUBECTL" delete namespace "$PROBE_NS" --wait=false > /dev/null 2>&1 || true; rm -rf "$T"; }
@@ -77,8 +87,26 @@ openssl x509 -in "$T/leaf.pem" -noout -checkend $((30 * 86400)) > /dev/null || e
 echo "server cert: verifies for $HOST against the CA; key matches; $(openssl x509 -in "$T/leaf.pem" -noout -enddate)"
 CA_B64=$(b64 < "$T/ca.pem")
 
+# ---------- 1b. --apply: 자리표시자를 실제 CA로 바꿔 한 번에 적용 ----------
+if [ -n "$APPLY_FILE" ]; then
+	[ -f "$APPLY_FILE" ] || die "manifest $APPLY_FILE not found" 2
+	# 환경 고유 값이 매니페스트에 다시 박히는 것을 막는다: caBundle 줄은 모두 자리표시자여야 한다.
+	LITERAL=$(grep -E '^[[:space:]]*caBundle:' "$APPLY_FILE" | grep -vF "$PLACEHOLDER" || true)
+	[ -z "$LITERAL" ] || die "$APPLY_FILE has a caBundle that is not the placeholder (a literal certificate must not be committed): $(echo "$LITERAL" | head -1 | cut -c1-80)" 2
+	[ "$(grep -cF "$PLACEHOLDER" "$APPLY_FILE")" -gt 0 ] || die "no caBundle placeholder ($PLACEHOLDER) found in $APPLY_FILE" 2
+	sed "s|$PLACEHOLDER|$CA_B64|g" "$APPLY_FILE" > "$T/applied.yaml"
+	! grep -qF "$PLACEHOLDER" "$T/applied.yaml" || die "a placeholder is still left after substitution" 1
+	# 바뀌는 내용 미리 보기(caBundle·관리 값 제외). 새 설치면 모두 새로 만들어지므로 비어 있을 수 있다.
+	k diff -f "$T/applied.yaml" > "$T/apply-diff.txt" 2> "$T/apply-diff.err" || true
+	grep -E '^[+-][^+-]' "$T/apply-diff.txt" | grep -vE '^[+-][[:space:]]*(caBundle|resourceVersion|generation|kubectl\.kubernetes\.io/last-applied-configuration):' > "$T/apply-diff-other.txt" || true
+	echo "apply     : $APPLY_FILE, placeholder -> CA ($(grep -cF "$PLACEHOLDER" "$APPLY_FILE") place(s)); lines changing besides caBundle: $(wc -l < "$T/apply-diff-other.txt")"
+	[ ! -s "$T/apply-diff-other.txt" ] || { head -20 "$T/apply-diff-other.txt" | sed 's/^/            /'; }
+	if [ $DRY -eq 1 ]; then k apply --dry-run=server -f "$T/applied.yaml" | sed 's/^/dry-run   : /'; exit 0; fi
+	k apply -f "$T/applied.yaml" | sed 's/^/apply     : /'
+fi
+
 # ---------- 2. 채울 항목 찾기 ----------
-k get validatingwebhookconfiguration "$VWC" > /dev/null 2>&1 || die "ValidatingWebhookConfiguration $VWC not found (apply config/webhook/manifests.yaml first)" 2
+k get validatingwebhookconfiguration "$VWC" > /dev/null 2>&1 || die "ValidatingWebhookConfiguration $VWC not found (run with --apply config/webhook/manifests.yaml for a first install)" 2
 mapfile -t ROWS < <(k get validatingwebhookconfiguration "$VWC" -o jsonpath='{range .webhooks[*]}{.name}{"|"}{.clientConfig.service.namespace}{"/"}{.clientConfig.service.name}{"|"}{.clientConfig.caBundle}{"\n"}{end}')
 IDX=() NAMES=() CURRENT=()
 for i in "${!ROWS[@]}"; do
@@ -99,7 +127,10 @@ for j in "${!IDX[@]}"; do
 		OPS="${OPS:+$OPS,}{\"op\":\"replace\",\"path\":\"/webhooks/${IDX[$j]}/clientConfig/caBundle\",\"value\":\"$CA_B64\"}"; CHANGES+=("${NAMES[$j]}")
 	fi
 done
-if [ $VERIFY_ONLY -eq 1 ]; then
+if [ -n "$APPLY_FILE" ]; then
+	[ ${#CHANGES[@]} -eq 0 ] || die "after --apply these entries still do not carry the CA: ${CHANGES[*]}" 1
+	echo "caBundle  : set by --apply in all ${#NAMES[@]} entries"
+elif [ $VERIFY_ONLY -eq 1 ]; then
 	[ ${#CHANGES[@]} -eq 0 ] || die "caBundle differs from the Secret's CA in: ${CHANGES[*]} (run without --verify-only to fix)" 1
 	echo "verify-only: all ${#NAMES[@]} entries already match"
 elif [ ${#CHANGES[@]} -eq 0 ]; then
