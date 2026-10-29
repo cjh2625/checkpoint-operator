@@ -69,3 +69,28 @@ webhooks:
         apiVersions: ["v1alpha1"]
         resources: ["checkpoints"]
         operations: ["CREATE", "UPDATE"]
+  # Pod가 만들어질 때(Checkpoint가 먼저 있는 순서) 같은 경고를 보인다(internal/webhook/pod_restart_policy.go). 위 pod-restore-guard(Fail, 보안 경계)에 얹지 않고 따로 둔다. 거부하지 않는다.
+  # failurePolicy Ignore·timeoutSeconds 3인 이유는 위 항목과 같다. 모든 네임스페이스의 Pod 생성이 거치므로 kube-system과 pco-system(이 웹훅을 제공하는 Pod가 만들어지는 곳)은 제외한다.
+  # CREATE만 본다: 갱신과 삭제는 경고할 것이 없다.
+  - name: pod-restart-policy.checkpoint.example.com
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 3
+    matchPolicy: Equivalent
+    clientConfig:
+      service:
+        name: pco-webhook-service
+        namespace: pco-system
+        path: /validate-v1-pod-restart-policy
+      caBundle: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURuakNDQW9hZ0F3SUJBZ0lVQitHdE1OdjAwa1BKME9WZWNHS1NHdTZISHdNd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0xURXJNQ2tHQTFVRUF3d2ljR052TFhkbFltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMgpZekFlRncweU5qRXdNRGd4TWpFME5UTmFGdzB6TmpFd01EVXhNakUwTlROYU1DMHhLekFwQmdOVkJBTU1JbkJqCmJ5MTNaV0pvYjI5ckxYTmxjblpwWTJVdWNHTnZMWE41YzNSbGJTNXpkbU13Z2dFaU1BMEdDU3FHU0liM0RRRUIKQVFVQUE0SUJEd0F3Z2dFS0FvSUJBUURKclJmTG9BVlpNNk54UlIzSEQzSk5nMUtPYlhZWG45WHFSVXAzWERoZgp2dE5mbHRqUE9nREcxWWVFWmwvYk12OVNwK2NRam41U1B1Q3VFcWdmWU55SHJYanVDZjh3RTVLYlhOMEFEVlVLCmJ4Y2tCVmpsejRYUE5uUUtQV2kvWmJWUDdUOXJRemlVVkZ3TXd1L25wNHpsRUlJbnozNUNXV0syY1pEeVpxQTIKaElzMGltUXRSb1NTSkhLaG5LUmxlZkk0anZhUkZDSE9DSzJUd041VHRHOTVJbHpFejg1VkhnajljQ2NhOWxnMgp6MG1CMzZmZENYcmUvUnpuWXJMS2hEczkzc0t0alJuYVBBWmJ2TE80Qy9GUkUwVjcvS1gvc3BNYlRDZko3YjFuClA2UVE1NjB1VUIzTEJKZC90TGdaOEkyOTlLOXdSZU42cHA5U09XekZ2ZmdYQWdNQkFBR2pnYlV3Z2JJd0hRWUQKVlIwT0JCWUVGRVFNcDBlcEhEVWNmY0dTS1NuOXNKRU55OE1qTUI4R0ExVWRJd1FZTUJhQUZFUU1wMGVwSERVYwpmY0dTS1NuOXNKRU55OE1qTUE4R0ExVWRFd0VCL3dRRk1BTUJBZjh3WHdZRFZSMFJCRmd3Vm9JaWNHTnZMWGRsClltaHZiMnN0YzJWeWRtbGpaUzV3WTI4dGMzbHpkR1Z0TG5OMlk0SXdjR052TFhkbFltaHZiMnN0YzJWeWRtbGoKWlM1d1kyOHRjM2x6ZEdWdExuTjJZeTVqYkhWemRHVnlMbXh2WTJGc01BMEdDU3FHU0liM0RRRUJDd1VBQTRJQgpBUUFPdk0vclQ5QjgxTVJnOExVWTQva1N3VVZxclBqTXlZQ1RkNlg5NGYwcFlieWNFcmc0WnROZTBXSHdBTkpICjNCT28yTDV0b1F1bDJmWDZ6YVlZRUw2NlJvMk9TZzFwd0tBZm96MWJ6QjNDQkYvbVV1T3BLSjVkbGFtaGR5RFMKRHZGcy81VjdFZFh2NzFLMXRIR2tlOEpsUmpBUnlsRlAvRmZjNzlpNGFrdFhuV3lBZzdYQTN1ZXRqSEk3OTg0Swp3bjJaR2VUdEZvNTdTVWdLVlJUYkwxZGc2cVBCSVg0VjBGbzZmbGUwTXF0NDVTcURSNTlpbTRTTE55bkJFaU9oCnN1eldJM3RGQk1tR2xFNEl1cDBsdkRJVGVsMnhrejBWYWxHenBla0o4d3Fpd2NhaXA3bFdDSmRBK0NqSnRHbFAKcWd5S3M5VzV6ajFZZUFzeks5QkY4WHBxCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "pco-system"]
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        operations: ["CREATE"]

@@ -221,6 +221,14 @@ func main() {
 		setupLog.Error(err, "Failed to create webhook", "webhook", "Checkpoint")
 		os.Exit(1)
 	}
+	// Pod 생성 때(Checkpoint가 먼저 있는 순서) 같은 경고를 보인다. PodRestoreGuard와 경로가 겹치지 않게 사용자 지정 경로를 쓴다(거부 없음, Checkpoint 목록은 캐시에서).
+	if err := ctrl.NewWebhookManagedBy(mgr, &corev1.Pod{}).
+		WithValidator(&podwebhook.PodRestartPolicyWarner{Client: mgr.GetClient()}).
+		WithValidatorCustomPath("/validate-v1-pod-restart-policy").
+		Complete(); err != nil {
+		setupLog.Error(err, "Failed to create webhook", "webhook", "Pod restartPolicy warning")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
