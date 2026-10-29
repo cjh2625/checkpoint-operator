@@ -175,6 +175,12 @@ func main() {
 		os.Exit(1)
 	}
 	containerdCheckpointer.BackupMode = volumeBackupMode
+	// 볼륨 백업·스냅샷·pause 마커 디렉터리를 소유자만 읽게(0700) 한다. kubelet이 hostPath를 0755로 만들어서 코드의 MkdirAll(0700)이 적용되지 않는다. 실패해도 시작은 막지 않는다.
+	if changed, err := checkpoint.EnsurePrivateDirs(); err != nil {
+		setupLog.Error(err, "Failed to restrict work directories to owner-only (0700); they stay readable by other users on the node")
+	} else if len(changed) > 0 {
+		setupLog.Info("Restricted work directories to owner-only (0700)", "directories", changed)
+	}
 	// 조정 시작 전에: 이전 인스턴스가 Pod 재개와 압축 확정 사이에 멈췄을 수 있다.
 	if n, err := containerdCheckpointer.CleanupStaleBackups(context.Background()); err != nil {
 		setupLog.Error(err, "Failed to clean up uncommitted volume snapshots")
