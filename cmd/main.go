@@ -214,6 +214,13 @@ func main() {
 		setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
 		os.Exit(1)
 	}
+	// Checkpoint 생성·수정 때 restartPolicy가 Never가 아닌 대상 Pod를 kubectl 경고로 알린다(거부 없음). 경로는 기본값(/validate-checkpoint-example-com-v1alpha1-checkpoint).
+	if err := ctrl.NewWebhookManagedBy(mgr, &checkpointv1alpha1.Checkpoint{}).
+		WithValidator(&podwebhook.CheckpointRestartPolicyWarner{Client: mgr.GetClient()}).
+		Complete(); err != nil {
+		setupLog.Error(err, "Failed to create webhook", "webhook", "Checkpoint")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
