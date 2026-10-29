@@ -85,7 +85,7 @@ var _ = Describe("Deleting a Checkpoint (cleanup finalizer)", func() {
 
 		Expect(k8sClient.Create(ctx, &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace, Labels: map[string]string{"app": "cleanup"}},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
+			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
 		})).To(Succeed())
 		cp := &checkpointv1alpha1.Checkpoint{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},

@@ -148,7 +148,7 @@ var _ = Describe("Background archive commit", func() {
 
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "commit-pod", Namespace: "default", Labels: map[string]string{"app": "commit"}},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
+			Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
 		}
 		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 		cp := &checkpointv1alpha1.Checkpoint{

@@ -102,6 +102,9 @@ type CheckpointReconciler struct {
 	// CR을 다시 조정 대기열에 넣는다(매니저 밖이면 nil).
 	commits      commitTracker
 	commitEvents chan event.GenericEvent
+
+	// restartPolicy가 Never가 아닌 대상 Pod를 이미 이벤트로 알린 기록(restart_policy.go).
+	restartPolicyWarned restartPolicyWarned
 }
 
 // +kubebuilder:rbac:groups=checkpoint.example.com,resources=checkpoints,verbs=get;list;watch;create;update;patch;delete
@@ -171,6 +174,9 @@ func (r *CheckpointReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, err
 		}
 	}
+
+	// 알림 전용: 장애 판정·복원에는 영향이 없다. 조건은 아래 단계가 status를 저장할 때 함께 나간다.
+	r.noteRestartPolicy(&cp, pods)
 
 	phase := cp.Status.Phase
 	if phase == "" {
