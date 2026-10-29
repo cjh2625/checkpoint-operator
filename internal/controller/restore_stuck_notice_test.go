@@ -201,6 +201,37 @@ var _ = Describe("RestoreStuck notice for a restore Pod stuck before its contain
 			Expect(rec.Events).To(HaveLen(1))
 		})
 
+		It("should forget a Pod once it is no longer stuck, so a later stuck period inside the interval is reported again", func() {
+			pods := []corev1.Pod{*stuckPod(old, "ContainerCreating")}
+			r.noteRestoreStuck(context.Background(), cp, pods)
+			<-rec.Events
+
+			// 기록이 남아 있다면 간격(10분) 안이라 알리지 못한다. 1분 뒤 Ready로 풀렸다가 2분 뒤 다시 멈춘 경우:
+			ready := stuckPod(old, "ContainerCreating")
+			ready.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			clock = now.Add(time.Minute)
+			r.noteRestoreStuck(context.Background(), cp, []corev1.Pod{*ready})
+			Expect(r.restoreStuckNotified.last).NotTo(HaveKey(cp.UID), "the record of an unstuck Pod must be dropped")
+
+			clock = now.Add(2 * time.Minute)
+			r.noteRestoreStuck(context.Background(), cp, pods)
+			Expect(rec.Events).To(HaveLen(1), "reported again right away: the old record is gone, not waiting out the interval")
+		})
+
+		It("should drop records of Pods that disappeared without touching another Checkpoint's records", func() {
+			other := &checkpointv1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "ns", UID: "cp-2"}}
+			otherPod := stuckPod(old, "ContainerCreating")
+			otherPod.UID = "pod-2"
+			r.noteRestoreStuck(context.Background(), cp, []corev1.Pod{*stuckPod(old, "ContainerCreating")})
+			r.noteRestoreStuck(context.Background(), other, []corev1.Pod{*otherPod})
+			Expect(r.restoreStuckNotified.last).To(HaveLen(2))
+
+			r.noteRestoreStuck(context.Background(), cp, nil) // 복원 Pod가 사라졌다
+			Expect(r.restoreStuckNotified.last).NotTo(HaveKey(cp.UID))
+			Expect(r.restoreStuckNotified.last).To(HaveKey(other.UID))
+			Expect(r.restoreStuckNotified.last[other.UID]).To(HaveKey(otherPod.UID))
+		})
+
 		It("should keep a separate memory per Checkpoint", func() {
 			other := &checkpointv1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "ns", UID: "cp-2"}}
 			pods := []corev1.Pod{*stuckPod(old, "ContainerCreating")}

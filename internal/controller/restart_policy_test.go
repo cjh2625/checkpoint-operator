@@ -109,6 +109,17 @@ var _ = Describe("Warning about target Pods whose restartPolicy is not Never", f
 		Expect(rec.Events).To(HaveLen(1))
 	})
 
+	It("should forget a Pod that disappeared while others remain, and warn again when it comes back", func() {
+		a, b := pod("a", "1", corev1.RestartPolicyAlways), pod("b", "2", corev1.RestartPolicyAlways)
+		r.noteRestartPolicy(cp, []corev1.Pod{a, b})
+		<-rec.Events
+		r.noteRestartPolicy(cp, []corev1.Pod{a}) // b가 사라졌다: a는 이미 알렸으니 조용
+		Expect(rec.Events).To(BeEmpty())
+		r.noteRestartPolicy(cp, []corev1.Pod{a, b}) // 같은 UID의 b가 다시 보인다: 기록이 지워졌으므로 다시 알린다
+		Expect(rec.Events).To(HaveLen(1))
+		Expect(<-rec.Events).To(ContainSubstring("Target Pod 'b'"))
+	})
+
 	It("should keep a separate memory per Checkpoint", func() {
 		other := &checkpointv1alpha1.Checkpoint{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "default", UID: "other-uid"}}
 		pods := []corev1.Pod{pod("web", "1", corev1.RestartPolicyAlways)}
