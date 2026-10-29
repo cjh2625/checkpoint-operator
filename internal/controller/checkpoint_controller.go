@@ -105,6 +105,9 @@ type CheckpointReconciler struct {
 
 	// restartPolicy가 Never가 아닌 대상 Pod를 이미 이벤트로 알린 기록(restart_policy.go).
 	restartPolicyWarned restartPolicyWarned
+
+	// 멈춘 복원 Pod를 RestoreStuck 이벤트로 알린 시각(restore_stuck_notice.go).
+	restoreStuckNotified restoreStuckNotified
 }
 
 // +kubebuilder:rbac:groups=checkpoint.example.com,resources=checkpoints,verbs=get;list;watch;create;update;patch;delete
@@ -112,6 +115,8 @@ type CheckpointReconciler struct {
 // +kubebuilder:rbac:groups=checkpoint.example.com,resources=checkpoints/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// 멈춘 복원 Pod의 kubelet 이벤트를 읽는다(restore_stuck_notice.go). list만 준다. RBAC은 네임스페이스·UID 제한을 강제하지 못하므로 코드가 복원 Pod의 네임스페이스와 involvedObject.uid로만 조회한다.
+// +kubebuilder:rbac:groups="",resources=events,verbs=list
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get
 
 // Checkpoint 리소스를 생명주기 단계에 따라 진행시킨다:
@@ -177,6 +182,7 @@ func (r *CheckpointReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// 알림 전용: 장애 판정·복원에는 영향이 없다. 조건은 아래 단계가 status를 저장할 때 함께 나간다.
 	r.noteRestartPolicy(&cp, pods)
+	r.noteRestoreStuck(ctx, &cp, pods)
 
 	phase := cp.Status.Phase
 	if phase == "" {
