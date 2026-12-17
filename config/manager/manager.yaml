@@ -31,6 +31,10 @@ spec:
         control-plane: controller-manager
         app.kubernetes.io/name: checkpoint-operator
     spec:
+      # 이미지는 linux/amd64만 게시한다(.github/workflows/release.yml).
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
       # 컨트롤 플레인 노드에서도 돌아야 한다. 단일 노드 클러스터에서는 그 노드가 유일한 노드이고 기본으로 control-plane taint가 있다.
       tolerations:
         - operator: Exists

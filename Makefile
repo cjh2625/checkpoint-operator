@@ -123,7 +123,7 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 # config를 임시 폴더에 복사해 렌더링하므로 저장소 파일(config/manager/kustomization.yaml)을 고치지 않는다.
 # IMG를 직접 줬을 때만 이미지를 바꾸고, 아니면 kustomization.yaml의 이미지(릴리스 태그)를 쓴다.
 RENDER = d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && cp -r config "$$d/config" && \
-	$(if $(filter-out file,$(origin IMG)),(cd "$$d/config/manager" && "$(KUSTOMIZE)" edit set image controller=$(IMG)) &&) \
+	$(if $(and $(filter-out file,$(origin IMG)),$(strip $(IMG))),(cd "$$d/config/manager" && "$(KUSTOMIZE)" edit set image "controller=$(IMG)") &&) \
 	"$(KUSTOMIZE)" build "$$d/config/default"
 
 ifndef ignore-not-found
