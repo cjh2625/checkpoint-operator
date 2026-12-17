@@ -87,7 +87,7 @@ var _ = Describe("Target Pods that finished successfully", func() {
 		makePod := func(phase corev1.PodPhase) {
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace, Labels: map[string]string{"app": "done"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+				Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
 			}
 			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 			pod.Status.Phase = phase

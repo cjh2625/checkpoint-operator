@@ -165,7 +165,7 @@ var _ = Describe("Restore back-off", func() {
 		It("should start over once a restored Pod has been Ready for 10 minutes", func() {
 			Expect(k8sClient.Create(ctx, &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace, Labels: map[string]string{"app": "backoff"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+				Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
 			})).To(Succeed())
 			setStatus(func(st *checkpointv1alpha1.CheckpointStatus) {
 				st.LastRestoreTime, st.LastRestoreReadyTime, st.ConsecutiveRestoreFailures = ago(20*time.Minute), ago(11*time.Minute), 3
@@ -190,7 +190,7 @@ var _ = Describe("Restore back-off", func() {
 		It("should record when the restored Pod became Ready, and leave Restored early if it fails first", func() {
 			Expect(k8sClient.Create(ctx, &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace, Labels: map[string]string{"app": "backoff"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+				Spec:       corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
 			})).To(Succeed())
 			setStatus(func(st *checkpointv1alpha1.CheckpointStatus) {
 				st.Phase, st.LastRestoreTime = checkpointv1alpha1.PhaseRestored, ago(5*time.Second)

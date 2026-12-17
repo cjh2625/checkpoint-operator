@@ -121,7 +121,9 @@ spec:
             readOnly: true
       volumes:
         # Pod 어드미션 웹훅(internal/webhook/pod_restore_guard.go)이 쓰는 TLS 인증서·키. cert-manager 대신 자체 서명하는 것은 이 졸업작품의 범위에 맞춘 선택이다.
-        # Secret은 `kubectl create secret tls pco-webhook-server-cert`로 한 번 직접 만들고, 같은 인증서(자체 서명이라 CA와 같다)를 ValidatingWebhookConfiguration의 caBundle에도 직접 넣는다. 자동 갱신은 없다.
+        # Secret은 `kubectl create secret tls pco-webhook-server-cert`로 한 번 직접 만든다(발급 명령은 README.md "Pod Admission Webhook 설치").
+        # ValidatingWebhookConfiguration의 caBundle(자체 서명이라 이 인증서가 곧 CA)은 손으로 넣지 않고 `./hack/webhook-cabundle.sh --apply config/webhook/manifests.yaml`로 채운다.
+        # config/webhook/manifests.yaml은 자리표시자만 있어 단독 apply가 안 된다. 자동 갱신은 없다: 인증서를 바꾸면 Secret을 교체하고 그 명령을 다시 실행한다.
         - name: webhook-cert
           secret:
             secretName: pco-webhook-server-cert

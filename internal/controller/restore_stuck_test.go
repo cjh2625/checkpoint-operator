@@ -114,7 +114,7 @@ var _ = Describe("A restored Pod stuck failing to start", func() {
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace, Labels: map[string]string{"app": "stuck"},
 					Annotations: map[string]string{restoreRefsAnnotation: currentRefs}},
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+				Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
 			}
 			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 			pod.Status.Phase, pod.Status.ContainerStatuses = corev1.PodPending, statuses

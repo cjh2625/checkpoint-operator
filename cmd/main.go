@@ -175,6 +175,12 @@ func main() {
 		os.Exit(1)
 	}
 	containerdCheckpointer.BackupMode = volumeBackupMode
+	// 볼륨 백업·스냅샷·pause 마커 디렉터리를 소유자만 읽게(0700) 한다. kubelet이 hostPath를 0755로 만들어서 코드의 MkdirAll(0700)이 적용되지 않는다. 실패해도 시작은 막지 않는다.
+	if changed, err := checkpoint.EnsurePrivateDirs(); err != nil {
+		setupLog.Error(err, "Failed to restrict work directories to owner-only (0700); they stay readable by other users on the node")
+	} else if len(changed) > 0 {
+		setupLog.Info("Restricted work directories to owner-only (0700)", "directories", changed)
+	}
 	// 조정 시작 전에: 이전 인스턴스가 Pod 재개와 압축 확정 사이에 멈췄을 수 있다.
 	if n, err := containerdCheckpointer.CleanupStaleBackups(context.Background()); err != nil {
 		setupLog.Error(err, "Failed to clean up uncommitted volume snapshots")
@@ -212,6 +218,21 @@ func main() {
 		WithValidator(&podwebhook.PodRestoreGuard{Client: mgr.GetClient()}).
 		Complete(); err != nil {
 		setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
+		os.Exit(1)
+	}
+	// Checkpoint 생성·수정 때 restartPolicy가 Never가 아닌 대상 Pod를 kubectl 경고로 알린다(거부 없음). 경로는 기본값(/validate-checkpoint-example-com-v1alpha1-checkpoint).
+	if err := ctrl.NewWebhookManagedBy(mgr, &checkpointv1alpha1.Checkpoint{}).
+		WithValidator(&podwebhook.CheckpointRestartPolicyWarner{Client: mgr.GetClient()}).
+		Complete(); err != nil {
+		setupLog.Error(err, "Failed to create webhook", "webhook", "Checkpoint")
+		os.Exit(1)
+	}
+	// Pod 생성 때(Checkpoint가 먼저 있는 순서) 같은 경고를 보인다. PodRestoreGuard와 경로가 겹치지 않게 사용자 지정 경로를 쓴다(거부 없음, Checkpoint 목록은 캐시에서).
+	if err := ctrl.NewWebhookManagedBy(mgr, &corev1.Pod{}).
+		WithValidator(&podwebhook.PodRestartPolicyWarner{Client: mgr.GetClient()}).
+		WithValidatorCustomPath("/validate-v1-pod-restart-policy").
+		Complete(); err != nil {
+		setupLog.Error(err, "Failed to create webhook", "webhook", "Pod restartPolicy warning")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
