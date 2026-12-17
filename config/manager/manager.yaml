@@ -165,6 +165,3 @@ spec:
             type: DirectoryOrCreate
       serviceAccountName: controller-manager
       terminationGracePeriodSeconds: 10
-      # GHCR의 비공개 이미지를 kubelet이 받을 수 있게 한다. Secret은 `kubectl create secret docker-registry`로 따로 만들며 이 저장소에는 없다.
-      imagePullSecrets:
-        - name: ghcr-pull-secret

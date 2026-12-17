@@ -116,10 +116,15 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default > dist/install.yaml
+	@$(RENDER) > dist/install.yaml
 
 ##@ Deployment
+
+# config를 임시 폴더에 복사해 렌더링하므로 저장소 파일(config/manager/kustomization.yaml)을 고치지 않는다.
+# IMG를 직접 줬을 때만 이미지를 바꾸고, 아니면 kustomization.yaml의 이미지(릴리스 태그)를 쓴다.
+RENDER = d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && cp -r config "$$d/config" && \
+	$(if $(filter-out file,$(origin IMG)),(cd "$$d/config/manager" && "$(KUSTOMIZE)" edit set image controller=$(IMG)) &&) \
+	"$(KUSTOMIZE)" build "$$d/config/default"
 
 ifndef ignore-not-found
   ignore-not-found = false
@@ -127,8 +132,7 @@ endif
 
 .PHONY: install
 install: manifests kustomize ## Install CRDs into the K8s cluster specified in ~/.kube/config.
-	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
-	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" apply -f -; else echo "No CRDs to install; skipping."; fi
+	"$(KUSTOMIZE)" build config/crd | "$(KUBECTL)" apply --server-side -f -
 
 .PHONY: uninstall
 uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
@@ -137,8 +141,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
+	@$(RENDER) | "$(KUBECTL)" apply --server-side -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.

@@ -5,4 +5,4 @@ kind: Kustomization
 images:
 - name: controller
   newName: ghcr.io/cjh2625/checkpoint-operator
-  newTag: df32972-fix1
+  newTag: v0.1.0
