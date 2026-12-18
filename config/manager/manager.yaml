@@ -31,6 +31,10 @@ spec:
         control-plane: controller-manager
         app.kubernetes.io/name: checkpoint-operator
     spec:
+      # 이미지는 linux/amd64만 게시한다(.github/workflows/release.yml).
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
       # 컨트롤 플레인 노드에서도 돌아야 한다. 단일 노드 클러스터에서는 그 노드가 유일한 노드이고 기본으로 control-plane taint가 있다.
       tolerations:
         - operator: Exists
@@ -165,6 +169,3 @@ spec:
             type: DirectoryOrCreate
       serviceAccountName: controller-manager
       terminationGracePeriodSeconds: 10
-      # GHCR의 비공개 이미지를 kubelet이 받을 수 있게 한다. Secret은 `kubectl create secret docker-registry`로 따로 만들며 이 저장소에는 없다.
-      imagePullSecrets:
-        - name: ghcr-pull-secret
