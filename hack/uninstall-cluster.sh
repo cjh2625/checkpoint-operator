@@ -3,10 +3,11 @@
 # ⚠ Checkpoint를 지우면 오퍼레이터가 그 노드의 체크포인트 이미지와 볼륨 백업을 실제로 지운다. 되돌릴 수 없어 --yes가 있어야 진행한다.
 # 노드 쪽(containerd·CRIU 패치)은 건드리지 않는다. pco-system과 함께 웹훅 인증서 Secret도 지워진다.
 #
-# 사용법: hack/uninstall-cluster.sh --namespace NS --yes
-#   -n, --namespace NS   install-cluster.sh로 설치한 네임스페이스. 이 네임스페이스의 Checkpoint만 지운다.
-#                        다른 네임스페이스에 Checkpoint가 남아 있으면 아무것도 지우지 않고 멈춘다.
+# 사용법: hack/uninstall-cluster.sh [--namespace NS] --yes
+#   -n, --namespace NS   이 네임스페이스의 Checkpoint만 지운다. 다른 네임스페이스에 Checkpoint가 남아 있으면 아무것도 지우지 않고 멈춘다.
+#                        생략하면 Checkpoint는 하나도 지우지 않고, 하나라도 남아 있으면 멈춘다(없을 때만 제거한다).
 #       --yes            위 경고를 이해하고 진행한다
+# 설치기가 붙인 라벨은 네임스페이스 옵션과 관계없이 모든 네임스페이스에서 되돌린다(직접 붙인 라벨은 그대로 둔다).
 # 환경변수: KUBECTL(기본 kubectl)
 set -euo pipefail
 
@@ -29,8 +30,7 @@ while [ $# -gt 0 ]; do
 	*) echo "unknown option: $1" >&2; usage ;;
 	esac
 done
-[ -n "$NS" ] || usage
-[[ "$NS" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || die "올바른 네임스페이스 이름이 아니다: $NS"
+[ -z "$NS" ] || [[ "$NS" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || die "올바른 네임스페이스 이름이 아니다: $NS"
 command -v "$KUBECTL" > /dev/null || die "$KUBECTL not found"
 echo "context   : $(k config current-context 2> /dev/null || echo '(none)')"
 
@@ -43,10 +43,14 @@ HAVE_CRD=0
 OTHERS="" MINE=""
 if [ $HAVE_CRD -eq 1 ]; then
 	ALL=$(k get checkpoints -A -o 'jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}')
-	OTHERS=$(printf '%s\n' "$ALL" | grep -v "^$NS/" | grep -v '^$' || true)
-	MINE=$(printf '%s\n' "$ALL" | grep "^$NS/" || true)
+	if [ -n "$NS" ]; then
+		OTHERS=$(printf '%s\n' "$ALL" | grep -v "^$NS/" | grep -v '^$' || true)
+		MINE=$(printf '%s\n' "$ALL" | grep "^$NS/" || true)
+	else
+		OTHERS=$(printf '%s\n' "$ALL" | grep -v '^$' || true)
+	fi
 fi
-[ -z "$OTHERS" ] || die "다른 네임스페이스에 Checkpoint가 남아 있어 아무것도 지우지 않고 멈춘다. 먼저 지우거나 그 네임스페이스로 이 스크립트를 따로 실행한다:
+[ -z "$OTHERS" ] || die "Checkpoint가 남아 있어 아무것도 지우지 않고 멈춘다. 지워도 되면 직접 지운다(예: kubectl delete checkpoints --all -n <네임스페이스>). 한 네임스페이스뿐이면 --namespace 로 이 스크립트가 지우게 할 수도 있다:
 $OTHERS"
 
 if [ -n "$MINE" ]; then
@@ -70,13 +74,16 @@ fi
 k delete validatingwebhookconfiguration validating-webhook-configuration --ignore-not-found > /dev/null
 k delete -f "$ROOT/config/webhook/manifests.yaml" --ignore-not-found > /dev/null
 echo "webhook   : 삭제"
-# 라벨은 설치기가 붙인 것만 되돌린다.
-if [ "$(k get namespace "$NS" -o "jsonpath={.metadata.labels['${MARK//./\\.}']}" 2> /dev/null)" = install-cluster ]; then
-	k label namespace "$NS" "$LABEL-" "$MARK-" > /dev/null
-	echo "label     : $NS 의 $LABEL 라벨을 제거했다"
-else
-	echo "label     : $NS 의 라벨은 설치기가 붙인 것이 아니라 그대로 둔다"
-fi
+# 설치기가 붙인 라벨만 되돌린다. 그 뒤 사용자가 값을 바꿨으면 표시만 지운다.
+for n in $(k get namespace -l "$MARK=install-cluster" -o 'jsonpath={.items[*].metadata.name}'); do
+	if [ "$(k get namespace "$n" -o "jsonpath={.metadata.labels.$LABEL}")" = true ]; then
+		k label namespace "$n" "$LABEL-" "$MARK-" > /dev/null
+		echo "label     : $n 의 $LABEL 라벨을 제거했다"
+	else
+		k label namespace "$n" "$MARK-" > /dev/null
+		echo "label     : $n 은 라벨 값이 바뀌어 있어 설치기 표시만 지웠다"
+	fi
+done
 k kustomize "$ROOT/config/default" | k delete --ignore-not-found --timeout=180s -f - > /dev/null || die "매니저·CRD 삭제가 끝나지 않았다(네임스페이스 $OP_NS 종료 대기?). kubectl get ns $OP_NS 를 확인하고 다시 실행한다."
 echo "manager   : 삭제(CRD, $OP_NS 와 안의 Secret 포함)"
 echo "done"

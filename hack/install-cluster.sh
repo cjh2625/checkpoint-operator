@@ -3,8 +3,9 @@
 # 다시 실행해도 안전하다(이미 된 단계는 그대로 두거나 같은 결과로 다시 적용한다). 저장소 파일은 고치지 않는다.
 # 노드 쪽(containerd·CRIU 패치)은 이 스크립트가 하지 않는다.
 #
-# 사용법: hack/install-cluster.sh --namespace NS
+# 사용법: hack/install-cluster.sh [--namespace NS]
 #   -n, --namespace NS   오퍼레이터가 보호·사용할 네임스페이스(이미 있어야 한다). 첫 버전은 하나만 받는다. pco-system은 안 된다.
+#                        생략하면 라벨 단계만 건너뛰고 나머지를 설치한다. 네임스페이스를 만든 뒤 이 옵션으로 다시 실행하거나 직접 라벨을 붙인다.
 # 환경변수: KUBECTL(기본 kubectl)
 # 범위: 신뢰된 사용자만 쓰는 단일 노드 클러스터. 네임스페이스 라벨은 복원 권한 경계가 아니다.
 # 필요: kubectl, openssl, base64
@@ -33,17 +34,21 @@ while [ $# -gt 0 ]; do
 	*) echo "unknown option: $1" >&2; usage ;;
 	esac
 done
-[ -n "$NS" ] || usage
-[[ "$NS" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || die "올바른 네임스페이스 이름이 아니다: $NS"
-[ "$NS" != "$OP_NS" ] || die "$OP_NS 는 대상 네임스페이스가 될 수 없다: 웹훅(Fail)이 오퍼레이터 자신의 Pod 생성을 막을 수 있다."
+if [ -n "$NS" ]; then
+	[[ "$NS" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || die "올바른 네임스페이스 이름이 아니다: $NS"
+	[ "$NS" != "$OP_NS" ] || die "$OP_NS 는 대상 네임스페이스가 될 수 없다: 웹훅(Fail)이 오퍼레이터 자신의 Pod 생성을 막을 수 있다."
+fi
 
 # ---------- 1. 사전 확인 ----------
 for c in "$KUBECTL" openssl base64; do command -v "$c" > /dev/null || die "$c not found"; done
 echo "context   : $(k config current-context 2> /dev/null || echo '(none)')"
-k get namespace "$NS" > /dev/null 2>&1 || die "namespace $NS not found (create it first: kubectl create namespace $NS)"
-# 웹훅은 라벨 값이 true인 네임스페이스만 본다. 다른 값이면 설치가 끝나도 보호되지 않으므로 클러스터를 바꾸기 전에 멈춘다.
-cur=$(k get namespace "$NS" -o "jsonpath={.metadata.labels.$LABEL}")
-{ [ -z "$cur" ] || [ "$cur" = true ]; } || die "namespace $NS 의 $LABEL=$cur 는 웹훅이 인식하는 값(true)이 아니다. 라벨을 고치거나 지우고 다시 실행한다."
+cur=""
+if [ -n "$NS" ]; then
+	k get namespace "$NS" > /dev/null 2>&1 || die "namespace $NS not found (create it first: kubectl create namespace $NS, 또는 --namespace 없이 설치하고 나중에 라벨을 붙인다)"
+	# 웹훅은 라벨 값이 true인 네임스페이스만 본다. 다른 값이면 설치가 끝나도 보호되지 않으므로 클러스터를 바꾸기 전에 멈춘다.
+	cur=$(k get namespace "$NS" -o "jsonpath={.metadata.labels.$LABEL}")
+	{ [ -z "$cur" ] || [ "$cur" = true ]; } || die "namespace $NS 의 $LABEL=$cur 는 웹훅이 인식하는 값(true)이 아니다. 라벨을 고치거나 지우고 다시 실행한다."
+fi
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -105,7 +110,9 @@ if ! "$ROOT/hack/webhook-cabundle.sh" --apply "$MANIFEST"; then
 fi
 
 # ---------- 6. 대상 네임스페이스 라벨 ----------
-if [ -z "$cur" ]; then
+if [ -z "$NS" ]; then
+	echo "label     : --namespace가 없어 건너뛴다"
+elif [ -z "$cur" ]; then
 	k label namespace "$NS" "$LABEL=true" "$MARK=install-cluster" > /dev/null
 	echo "label     : $NS 에 $LABEL=true 를 붙였다"
 else
@@ -113,8 +120,19 @@ else
 fi
 
 # ---------- 7. 다음 할 일 ----------
-cat << EOF
+if [ -z "$NS" ]; then
+	cat << EOF
+
+설치 완료(네임스페이스 라벨 제외). 복원을 쓸 네임스페이스를 만든 뒤 다음 중 하나를 한다:
+  hack/install-cluster.sh --namespace <이름>
+  kubectl label namespace <이름> $LABEL=true   (설치기가 붙인 라벨이 아니라 제거 때 그대로 남는다)
+그다음 카운터 예제로 복원을 확인한다(Pod가 다시 뜨는 것만이 아니라 카운터 값이 이어지는지까지).
+제거: hack/uninstall-cluster.sh --yes   (Checkpoint가 하나라도 남아 있으면 멈춘다)
+EOF
+else
+	cat << EOF
 
 설치 완료. 다음으로 카운터 예제로 복원을 확인한다(Pod가 다시 뜨는 것만이 아니라 카운터 값이 이어지는지까지).
 제거: hack/uninstall-cluster.sh --namespace $NS --yes   (Checkpoint 삭제는 노드의 체크포인트 이미지와 볼륨 백업을 실제로 지운다)
 EOF
+fi
