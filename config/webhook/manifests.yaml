@@ -53,10 +53,14 @@ webhooks:
         resources: ["pods"]
         operations: ["CREATE", "UPDATE"]
     # 이 오퍼레이터를 실제로 쓰는 네임스페이스(사용자가 레이블을 붙여야 함)로 범위를 좁혀 failurePolicy: Fail의 영향을 줄인다. 관계없는 네임스페이스의 Pod는 웹훅이 내려가도 영향이 없다.
-    # pco-system에도 레이블이 필요하다: 오퍼레이터 자신의 DaemonSet Pod가 거기서 만들어지기 때문이다.
+    # pco-system은 레이블이 있어도 제외한다: 이 웹훅이 Fail이라, 오퍼레이터가 내려갔을 때 오퍼레이터 자신의 Pod(DaemonSet) 생성까지 막혀 스스로 복구하지 못하기 때문이다.
     namespaceSelector:
       matchLabels:
         checkpoint-operator-enabled: "true"
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["pco-system"]
   # Checkpoint 생성·수정 때 restartPolicy가 Never가 아닌 대상 Pod를 kubectl 경고로만 알린다(internal/webhook/checkpoint_restart_policy.go). 거부하지 않는다.
   # Ignore인 이유: 안내용이라 막을 것이 없고, Fail이면 오퍼레이터가 내려갔을 때 복구하려고 Checkpoint를 손보는 것까지 막힌다. 위 Pod 웹훅은 보안 경계라 Fail인 것과 다르다.
   # timeoutSeconds 3: 응답이 없을 때 kubectl이 기본 10초를 기다리지 않게 한다. status 갱신(checkpoints/status)은 규칙에 없어 호출되지 않는다.
