@@ -50,7 +50,9 @@ if [ $HAVE_CRD -eq 1 ]; then
 		OTHERS=$(printf '%s\n' "$ALL" | grep -v '^$' || true)
 	fi
 fi
-[ -z "$OTHERS" ] || die "Checkpoint가 남아 있어 아무것도 지우지 않고 멈춘다. 지워도 되면 직접 지운다(예: kubectl delete checkpoints --all -n <네임스페이스>). 한 네임스페이스뿐이면 --namespace 로 이 스크립트가 지우게 할 수도 있다:
+[ -z "$OTHERS" ] || die "Checkpoint가 남아 있어 아무것도 지우지 않고 멈춘다. 지워도 되면 직접 지운다(예: kubectl delete checkpoints --all -n <네임스페이스>). 한 네임스페이스뿐이면 --namespace 로 이 스크립트가 지우게 할 수도 있다.
+모두 지우려면: kubectl delete checkpoints --all -A   (노드의 체크포인트 이미지와 볼륨 백업도 함께 지워지며 되돌릴 수 없다)
+남아 있는 Checkpoint:
 $OTHERS"
 
 if [ -n "$MINE" ]; then

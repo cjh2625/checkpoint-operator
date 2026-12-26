@@ -28,6 +28,13 @@ case ${1:-} in
 *) echo "unknown option: $1" >&2; usage ;;
 esac
 
+# 매니저가 준비되지 않을 때, 로그에서 containerd 접속 오류가 있으면 원인으로 함께 보여 준다(probe 실패 이벤트에는 원인이 담기지 않는다).
+show_containerd_error() {
+	local lines
+	lines=$(k -n "$OP_NS" logs ds/pco-controller-manager --tail=200 2> /dev/null | grep -iE 'cannot reach containerd|connect to containerd' | tail -n 3 || true)
+	[ -z "$lines" ] || printf '오퍼레이터가 containerd에 접속하지 못한다(노드의 /run/containerd/containerd.sock 소유자·권한과 containerd 상태 확인):\n%s\n' "$lines" >&2
+}
+
 # ---------- 1. 사전 확인 ----------
 for c in "$KUBECTL" openssl base64; do command -v "$c" > /dev/null || die "$c not found"; done
 echo "context   : $(k config current-context 2> /dev/null || echo '(none)')"
@@ -64,7 +71,7 @@ k wait --for=condition=Established --timeout=60s crd/checkpoints.checkpoint.exam
 echo "manager   : 적용 완료, CRD Established"
 
 # ---------- 4. 매니저 준비 대기 ----------
-k -n "$OP_NS" rollout status ds/pco-controller-manager --timeout=300s || die "매니저 DaemonSet이 준비되지 않았다(이미지 pull, 노드 자원 확인: kubectl -n $OP_NS describe pod)"
+k -n "$OP_NS" rollout status ds/pco-controller-manager --timeout=300s || { show_containerd_error; die "매니저 DaemonSet이 준비되지 않았다(이미지 pull, 노드 자원 확인: kubectl -n $OP_NS describe pod, 로그: kubectl -n $OP_NS logs ds/pco-controller-manager)"; }
 # 웹훅 Service는 웹훅 매니페스트의 첫 문서다. /readyz는 TLS까지 보장하지 않으므로, 웹훅을 등록하기 전에 Service에 Ready 엔드포인트가 생길 때까지 기다린다.
 grep -q '^kind: Service' "$MANIFEST" || die "$MANIFEST 에서 Service를 찾지 못했다"
 awk '/^---$/ {exit} {print}' "$MANIFEST" | k apply -f - > /dev/null
@@ -74,7 +81,7 @@ for _ in $(seq 60); do
 	[ -z "$ready" ] || break
 	sleep 2
 done
-[ -n "$ready" ] || die "웹훅 Service에 Ready 엔드포인트가 없다(2분 대기)"
+[ -n "$ready" ] || { show_containerd_error; die "웹훅 Service에 Ready 엔드포인트가 없다(2분 대기)"; }
 echo "service   : Ready 엔드포인트 $ready"
 
 # ---------- 5. 웹훅 등록과 실제 호출 검증 ----------
