@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-cluster.sh가 설치한 것을 순서대로 제거한다: Checkpoint → 웹훅 → 설치기가 붙인 라벨 → 매니저·CRD(pco-system 포함).
+# install-cluster.sh가 설치한 것을 순서대로 제거한다: Checkpoint → 웹훅 → 매니저·CRD(pco-system 포함).
 # ⚠ Checkpoint를 지우면 오퍼레이터가 그 노드의 체크포인트 이미지와 볼륨 백업을 실제로 지운다. 되돌릴 수 없어 --yes가 있어야 진행한다.
 # 노드 쪽(containerd·CRIU 패치)은 건드리지 않는다. pco-system과 함께 웹훅 인증서 Secret도 지워진다.
 #
@@ -7,7 +7,7 @@
 #   -n, --namespace NS   이 네임스페이스의 Checkpoint만 지운다. 다른 네임스페이스에 Checkpoint가 남아 있으면 아무것도 지우지 않고 멈춘다.
 #                        생략하면 Checkpoint는 하나도 지우지 않고, 하나라도 남아 있으면 멈춘다(없을 때만 제거한다).
 #       --yes            위 경고를 이해하고 진행한다
-# 설치기가 붙인 라벨은 네임스페이스 옵션과 관계없이 모든 네임스페이스에서 되돌린다(직접 붙인 라벨은 그대로 둔다).
+# 예전 설치기가 네임스페이스에 붙인 라벨(checkpoint-operator-enabled)은 되돌린다. 직접 붙인 라벨은 그대로 둔다.
 # 환경변수: KUBECTL(기본 kubectl)
 set -euo pipefail
 
@@ -68,13 +68,12 @@ if [ -n "$MINE" ]; then
 	echo "checkpoint: $NS 의 Checkpoint 삭제 완료"
 fi
 
-# ---------- 3. 웹훅 → 설치기가 붙인 라벨 → 매니저·CRD ----------
-# 웹훅(Fail)을 먼저 지워야 매니저가 없는 동안 라벨 붙은 네임스페이스의 Pod 생성이 막히지 않는다.
-# Service보다 Fail 웹훅 설정을 먼저 지운다(Service만 없으면 라벨 붙은 네임스페이스의 Pod 생성이 막힌다).
+# ---------- 3. 웹훅 → 예전 설치의 라벨 → 매니저·CRD ----------
+# Service보다 Fail 웹훅 설정을 먼저 지운다(Service만 없으면 restore-refs를 건드리는 Pod 요청이 막힌다).
 k delete validatingwebhookconfiguration validating-webhook-configuration --ignore-not-found > /dev/null
 k delete -f "$ROOT/config/webhook/manifests.yaml" --ignore-not-found > /dev/null
 echo "webhook   : 삭제"
-# 설치기가 붙인 라벨만 되돌린다. 그 뒤 사용자가 값을 바꿨으면 표시만 지운다.
+# 예전 설치기가 붙인 라벨만 되돌린다. 그 뒤 사용자가 값을 바꿨으면 표시만 지운다.
 for n in $(k get namespace -l "$MARK=install-cluster" -o 'jsonpath={.items[*].metadata.name}'); do
 	if [ "$(k get namespace "$n" -o "jsonpath={.metadata.labels.$LABEL}")" = true ]; then
 		k label namespace "$n" "$LABEL-" "$MARK-" > /dev/null

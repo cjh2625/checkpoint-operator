@@ -170,7 +170,7 @@ declare -A OK200 FAILOPEN ERR5
 for n in "${NAMES[@]}"; do OK200[$n]=$(metric_sum request_total "$n" 'code="200"'); ERR5[$n]=$(metric_sum request_total "$n" 'code="5'); FAILOPEN[$n]=$(metric_sum fail_open_count "$n"); done
 
 PROBE_NS="pco-cabundle-probe-$$"
-k create namespace "$PROBE_NS" > /dev/null; k label namespace "$PROBE_NS" checkpoint-operator-enabled=true > /dev/null
+k create namespace "$PROBE_NS" > /dev/null
 POD_YAML='apiVersion: v1
 kind: Pod
 metadata: {name: probe, labels: {app: cabundle-probe}}
