@@ -145,7 +145,12 @@ fi
 # ---------- 4. 검증 (1): 바뀐 것은 caBundle뿐이고, 값이 Secret의 CA와 일치한다 ----------
 snapshot > "$T/after.yaml"
 diff -u "$T/before.yaml" "$T/after.yaml" > "$T/diff.txt" || { cat "$T/diff.txt" >&2; die "something other than caBundle changed in $VWC" 1; }
-echo "check 1a  : nothing in $VWC changed except caBundle (rules, namespaceSelector, failurePolicy, timeout, ... identical before/after)"
+if [ -n "$APPLY_FILE" ]; then
+	# 이 비교의 '전'은 --apply를 끝낸 상태다. 적용으로 rules·selector 등이 바뀌었을 수 있으므로 적용 전과 같다고 말하지 않는다.
+	echo "check 1a  : apart from caBundle, $VWC matches its state right after --apply (not compared with the state before --apply)"
+else
+	echo "check 1a  : nothing in $VWC changed except caBundle (rules, namespaceSelector, failurePolicy, timeout, ... identical before/after)"
+fi
 mapfile -t NOW < <(k get validatingwebhookconfiguration "$VWC" -o jsonpath='{range .webhooks[*]}{.name}{"|"}{.clientConfig.service.namespace}{"/"}{.clientConfig.service.name}{"|"}{.clientConfig.caBundle}{"\n"}{end}')
 BAD=0
 for row in "${NOW[@]}"; do
@@ -170,7 +175,7 @@ declare -A OK200 FAILOPEN ERR5
 for n in "${NAMES[@]}"; do OK200[$n]=$(metric_sum request_total "$n" 'code="200"'); ERR5[$n]=$(metric_sum request_total "$n" 'code="5'); FAILOPEN[$n]=$(metric_sum fail_open_count "$n"); done
 
 PROBE_NS="pco-cabundle-probe-$$"
-k create namespace "$PROBE_NS" > /dev/null; k label namespace "$PROBE_NS" checkpoint-operator-enabled=true > /dev/null
+k create namespace "$PROBE_NS" > /dev/null
 POD_YAML='apiVersion: v1
 kind: Pod
 metadata: {name: probe, labels: {app: cabundle-probe}}
