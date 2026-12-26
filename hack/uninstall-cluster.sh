@@ -69,7 +69,7 @@ if [ -n "$MINE" ]; then
 fi
 
 # ---------- 3. 웹훅 → 예전 설치의 라벨 → 매니저·CRD ----------
-# Service보다 Fail 웹훅 설정을 먼저 지운다(Service만 없으면 restore-refs를 건드리는 Pod 요청이 막힌다).
+# Service보다 Fail 웹훅 설정을 먼저 지운다(Service만 없으면 restore-refs를 바꾸는 요청이 막힌다).
 k delete validatingwebhookconfiguration validating-webhook-configuration --ignore-not-found > /dev/null
 k delete -f "$ROOT/config/webhook/manifests.yaml" --ignore-not-found > /dev/null
 echo "webhook   : 삭제"

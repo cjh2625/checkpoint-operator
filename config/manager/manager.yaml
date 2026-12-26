@@ -104,6 +104,7 @@ spec:
         volumeMounts:
           - name: containerd-run
             mountPath: /run/containerd
+            readOnly: true # 소켓 연결만 하면 되고(읽기 전용 마운트에서도 된다), 런타임 디렉터리의 파일은 건드리지 않는다.
           - name: cgroup
             mountPath: /sys/fs/cgroup
           - name: tmp
