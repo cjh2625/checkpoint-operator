@@ -14,7 +14,7 @@ set -euo pipefail
 
 CONTAINERD_VERSION=v2.3.6
 CRIU_VERSION=v4.2.1
-GO_MINOR=go1.27
+GO_MIN=1.26.8 # containerd v2.3.6의 go.mod가 요구하는 최소 버전. CONTAINERD_VERSION을 바꾸면 함께 확인한다.
 ENV_NAME=CONTAINERD_CHECKPOINT_RESTORE_PATCH_ENABLED
 DROPIN=/etc/systemd/system/containerd.service.d/checkpoint-operator.conf
 RUNC_CONF=/etc/criu/runc.conf
@@ -116,11 +116,14 @@ for m in libprotobuf-c libcap libnl-3.0 uuid libbsd gnutls libnftables; do pkg-c
 [ -z "$missing" ] || die "CRIU 빌드 도구가 없다:$missing
   sudo apt-get install -y $APT_PKGS"
 as_user() { runuser -l "$SUDO_USER" -c "$*"; }
-GO_VERSION=$(as_user 'go version' 2> /dev/null || true)
-case $GO_VERSION in
-*" $GO_MINOR"*) ;;
-*) die "containerd $CONTAINERD_VERSION 빌드에는 Go $GO_MINOR.x가 필요하다(이 사용자의 PATH: ${GO_VERSION:-go 없음}). https://go.dev/dl/ 에서 받아 PATH에 둔다." ;;
-esac
+# 로그인 셸이 인사말 같은 것을 함께 출력할 수 있으므로 go version 줄만 읽고, 실행이 실패하면 없는 것으로 본다.
+GO_VERSION=$(as_user 'go version' 2> /dev/null) || GO_VERSION=""
+GO_VERSION=$(grep '^go version go' <<< "$GO_VERSION" | tail -n 1 || true)
+ver=${GO_VERSION#go version go}
+ver=${ver%% *}
+# 버전 순 정렬에서 최소 버전이 먼저 오면 그 이상이다. 숫자로 시작하지 않는 값(go 없음, devel)은 거부한다.
+[[ "$ver" =~ ^[0-9]+\.[0-9]+ ]] && [ "$(printf '%s\n%s\n' "$GO_MIN" "$ver" | sort -V | head -1)" = "$GO_MIN" ] ||
+	die "containerd $CONTAINERD_VERSION 빌드에는 Go $GO_MIN 이상이 필요하다(이 사용자의 PATH: ${GO_VERSION:-go 없음}). https://go.dev/dl/ 에서 받아 PATH에 둔다."
 echo "node      : $(uname -m), cgroup v2, containerd $CT_TARGET, criu $CRIU_TARGET, $GO_VERSION, 빌드 사용자 $SUDO_USER"
 
 # ---------- 2. 두 바이너리를 먼저 모두 빌드·검증(아직 시스템은 그대로) ----------
