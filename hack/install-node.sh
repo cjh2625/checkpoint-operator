@@ -9,7 +9,7 @@
 # 설치 중 containerd가 못 뜨거나 확인에 실패하면 자동으로 원래 상태로 되돌린다.
 # 지원 범위: 설치기가 기록한 상태와 깨끗한 노드. 이미 손으로 패치한 노드는 멈춘다.
 # 환경변수: WORK_DIR(빌드 작업 폴더, 기본 <사용자 홈>/.cache/checkpoint-operator-node), STATE_DIR(원본 기록)
-# 설치 뒤 이미 떠 있는 오퍼레이터 Pod는 containerd 연결이 끊기므로 다시 시작해야 한다.
+# 오퍼레이터는 containerd 소켓 폴더를 마운트하므로 containerd가 다시 떠도 재시작 없이 다시 연결한다(소켓 파일만 마운트한 예전 배포는 Pod를 다시 시작한다).
 set -euo pipefail
 
 CONTAINERD_VERSION=v2.3.6
@@ -81,7 +81,7 @@ if [ "$MODE" = rollback ]; then
 	ensure_state
 	log "처음 설치하기 전 상태로 되돌린다"
 	restore_originals || die "되돌리기에 실패했다. 원본은 $STATE 에 있다. 손으로 복사한 뒤 'systemctl daemon-reload && systemctl start containerd' 를 실행한다."
-	log "되돌렸다. 이미 떠 있는 오퍼레이터 Pod는 다시 시작한다: kubectl -n pco-system delete pod -l control-plane=controller-manager"
+	log "되돌렸다. 오퍼레이터가 계속 연결이 안 되면(소켓 파일을 마운트한 예전 배포): kubectl -n pco-system delete pod -l control-plane=controller-manager"
 	exit 0
 fi
 
@@ -217,7 +217,7 @@ echo "verify    : containerd active(패치 환경변수 적용), criu $("$CRIU_T
 # 노드 Ready와 매니저 재연결은 kubectl이 되는 곳에서 확인한다.
 cat << EOF
 
-노드 설치 완료. 이미 떠 있는 오퍼레이터 Pod는 containerd 연결이 끊겼으므로 다시 시작한다:
+노드 설치 완료. 이미 떠 있는 오퍼레이터는 새 containerd 소켓에 다시 연결한다. 계속 연결이 안 되면(소켓 파일을 마운트한 예전 배포):
   kubectl -n pco-system delete pod -l control-plane=controller-manager
 노드 상태 확인: kubectl get nodes
 되돌리기: sudo $0 --rollback
