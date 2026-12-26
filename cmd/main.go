@@ -241,7 +241,12 @@ func main() {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	// readiness만 containerd를 확인한다. liveness에 넣으면 권한 문제처럼 재시작으로 안 풀리는 상태에서 재시작만 반복한다.
+	containerdReady := checkpoint.ContainerdReadyCheck(func(ctx context.Context) error {
+		_, err := containerdCheckpointer.Client.Version(ctx)
+		return err
+	})
+	if err := mgr.AddReadyzCheck("readyz", containerdReady); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
