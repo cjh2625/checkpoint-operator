@@ -93,6 +93,7 @@ spec:
             port: 8081
           initialDelaySeconds: 5
           periodSeconds: 10
+          timeoutSeconds: 3 # containerd 확인의 제한시간(2초)보다 길어야 한다.
         # 프로젝트 요구에 맞게 자원 요청·제한을 조정할 수 있다(https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/).
         resources:
           limits:
