@@ -80,7 +80,7 @@ containerd만으로 CRIU 복원을 하면 kubelet이 모르는 컨테이너가 �
 containerd v2.3.6을 쓰는 단일 노드 Kubernetes(v1.30 이상, amd64)에서 저장소를 받아 다음 두 명령으로 설치합니다.
 
 ```bash
-git clone https://github.com/cjh2625/checkpoint-operator && cd checkpoint-operator
+git clone --branch v0.1.0 https://github.com/cjh2625/checkpoint-operator && cd checkpoint-operator
 sudo ./hack/install-node.sh     # 노드: 패치한 containerd·CRIU 설치
 ./hack/install-cluster.sh       # 클러스터: 오퍼레이터와 웹훅 설치
 ```

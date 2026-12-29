@@ -88,10 +88,10 @@ sudo apt-get install -y build-essential git pkg-config libprotobuf-dev libprotob
 
 ## 2. 노드 패치 설치
 
-저장소를 받아 그 루트에서 실행합니다.
+저장소를 받아 그 루트에서 실행합니다. `--branch v0.1.0`은 설치 스크립트와 설정을 오퍼레이터 이미지(`v0.1.0`)와 같은 버전으로 받기 위한 것입니다.
 
 ```bash
-git clone https://github.com/cjh2625/checkpoint-operator && cd checkpoint-operator
+git clone --branch v0.1.0 https://github.com/cjh2625/checkpoint-operator && cd checkpoint-operator
 ```
 
 ```bash
